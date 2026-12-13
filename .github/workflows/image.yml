@@ -21,7 +21,7 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker build --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" --label "org.opencontainers.image.revision=${GITHUB_SHA}" --tag "${image}:${GITHUB_SHA}" .
+          docker build --provenance=false --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" --label "org.opencontainers.image.revision=${GITHUB_SHA}" --tag "${image}:${GITHUB_SHA}" .
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "${image}:${GITHUB_SHA}"
           if [ "$GITHUB_REF" = "refs/heads/main" ]; then
