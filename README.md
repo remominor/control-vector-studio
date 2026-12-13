@@ -22,11 +22,15 @@ The Compose setup defaults to Basalt and the model ID `basalt-qwen4-35b-vector`.
 
 Basalt needs the collection under a configured `--steer-dir`. Studio uses `/mnt/storage/models/qwen4-35b-a3b/vectors` by default and loads files on demand at layers 2–38. Set `STUDIO_BASALT_VECTOR_DIR` if that absolute path differs on the **Basalt host**. The Studio container needs HTTPS access to llama-swap, with no GGUF mount.
 
-Basalt has eight registry slots. If the original three language vectors are preloaded, five slots remain for other files. Studio first reclaims inactive entries it registered. When a complete replacement mix needs more space, Studio can also unload its own entries that the new mix turns off. It leaves preloaded vectors and registrations from other clients in place. A mix that will not fit is rejected before changing steering. Use `STUDIO_MODEL` if your llama-swap model ID differs.
+Current Basalt supports 32 registry entries, so a full Stage 7 manifest can preload the entire collection. Studio applies a mix directly to those entries. With a partial manifest, Studio loads the missing files on demand and reclaims only its own registrations when more space is needed. Set `STUDIO_BASALT_REGISTRY_CAPACITY=8` for an older eight-slot engine. Use `STUDIO_MODEL` if your llama-swap model ID differs.
 
 GitHub Actions tests the image and publishes it to GHCR on each push. Images are tagged with the full commit SHA. Pushes to `main` also update `latest`. The Git deployment above builds from your checkout and works independently of registry access.
 
-## Run directly or use Gemma 4
+## Use a remote ik_llama.cpp engine from Unraid
+
+Set `STUDIO_BACKEND=gemma` in `.env` and set `STUDIO_MODEL` to the ik_llama.cpp model ID in llama-swap. With the default Compose settings, `STUDIO_VECTOR_DIR=/mnt/storage/models/gemma4/vectors` refers to the absolute path **on the ik_llama.cpp host**. If ik_llama.cpp runs in a container, use the path inside that container. Studio sends each path through llama-swap and ik_llama.cpp opens the GGUF when the slider needs it. Keep the files with the engine. The Studio service on Unraid needs no mount.
+
+## Run directly
 
 ```sh
 uv sync --locked
@@ -41,7 +45,8 @@ STUDIO_BACKEND=basalt STUDIO_UPSTREAM_URL=https://llama-swap.example.net \
 | `STUDIO_MODEL` | llama-swap model ID. Defaults to `basalt-qwen4-35b-vector` or `wicked-stuff-vector`, depending on the backend. |
 | `STUDIO_UPSTREAM_TOKEN` | Optional upstream bearer token. |
 | `STUDIO_ALLOWED_HOSTS` | Additional allowed UI hostnames or IPv4 addresses, comma-separated and without ports. |
-| `STUDIO_VECTOR_DIR` | Gemma vector directory, defaulting to `/mnt/storage/models/gemma4/vectors`. Studio and ik_llama.cpp must see these files at the same absolute path. For a Gemma container, mount the directory read-only. |
+| `STUDIO_VECTOR_DIR` | Absolute vector path as seen by ik_llama.cpp, defaulting to `/mnt/storage/models/gemma4/vectors`. |
+| `STUDIO_CHECK_LOCAL_VECTORS` | Direct Gemma runs check the directory locally by default. Compose defaults to `0` so the files can live on a separate inference host. For remote direct runs, set `0`. |
 | `STUDIO_MULTI_AXIS` | Basalt enables combined steering by default. For Gemma, use `1` after verifying combined steering on the target. |
 
 Use one Studio worker per model so requests share a lock. Basalt and Gemma presets use separate files under `$XDG_STATE_HOME/control-vector-studio`, or `~/.local/state/control-vector-studio` for a direct run. The original Gemma preset file is still used.
@@ -53,6 +58,6 @@ uv run --locked pytest -q
 docker build --target test .
 ```
 
-To check the Gemma vector files, run `uv run python -m studio.verify`. To check live steering, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
+To check the Gemma vector files offline, run `uv run python -m studio.verify` where the files are available. To check live steering, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
 
 The Studio API accepts integer percentage points in steps of five. Read the current revision and strengths from `GET /api/state`, then send `{"revision":"…","strengths":{…}}` to `PUT /api/steering`.

@@ -107,7 +107,8 @@ def main():
     args = parser.parse_args()
     settings = Settings.from_env()
     if settings.backend == "gemma":
-        check_files(settings.directory)
+        if not args.live or settings.check_local_vectors:
+            check_files(settings.directory)
     elif not args.live:
         parser.error("Use --live to verify the Basalt registry and steering.")
     if args.live:

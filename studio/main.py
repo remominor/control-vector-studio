@@ -28,6 +28,8 @@ class Settings:
     backend: str = "gemma"
     allowed_hosts: tuple[str, ...] = ()
     basalt_directory: Path = Path("/mnt/storage/models/qwen4-35b-a3b/vectors")
+    check_local_vectors: bool = True
+    basalt_registry_capacity: int = 32
 
     @classmethod
     def from_env(cls):
@@ -36,13 +38,19 @@ class Settings:
         backend = os.getenv("STUDIO_BACKEND", defaults.backend)
         if backend not in {"gemma", "basalt"}:
             raise ValueError("STUDIO_BACKEND must be gemma or basalt.")
-        model = os.getenv("STUDIO_MODEL", "basalt-qwen4-35b-vector" if backend == "basalt" else defaults.model)
-        directory = Path(os.getenv("STUDIO_VECTOR_DIR", str(defaults.directory))).absolute()
+        default_model = "basalt-qwen4-35b-vector" if backend == "basalt" else defaults.model
+        model = os.getenv("STUDIO_MODEL") or default_model
+        directory = Path(os.getenv("STUDIO_VECTOR_DIR", str(defaults.directory)))
+        check_local_vectors = os.getenv("STUDIO_CHECK_LOCAL_VECTORS", "1") == "1"
+        if backend == "gemma" and not check_local_vectors and not directory.is_absolute():
+            raise ValueError("STUDIO_VECTOR_DIR must be an absolute path on the ik_llama.cpp host.")
         return cls(
             url=url,
             model=model,
-            directory=directory,
-            multi_axis=os.getenv("STUDIO_MULTI_AXIS", "1" if backend == "basalt" else "0") == "1",
+            directory=directory.absolute(),
+            multi_axis=(os.getenv("STUDIO_MULTI_AXIS") or ("1" if backend == "basalt" else "0")) == "1",
+            check_local_vectors=check_local_vectors,
+            basalt_registry_capacity=int(os.getenv("STUDIO_BASALT_REGISTRY_CAPACITY", str(defaults.basalt_registry_capacity))),
             token=os.getenv("STUDIO_UPSTREAM_TOKEN", ""),
             backend=backend,
             basalt_directory=Path(os.getenv("STUDIO_BASALT_VECTOR_DIR", str(defaults.basalt_directory))),
@@ -123,7 +131,9 @@ class Studio:
         for axis in AXES:
             paths = {part: axis.path(self.settings.directory, part) for part in ("debias", axis.left, axis.right)}
             self.paths[axis.key] = paths
-            missing = [Path(path).name for path in paths.values() if not Path(path).is_file()]
+            missing = []
+            if self.settings.check_local_vectors:
+                missing = [Path(path).name for path in paths.values() if not Path(path).is_file()]
             self.axes.append({**asdict(axis), "missing": missing})
 
     async def request(self, method, path, **kwargs):
@@ -297,11 +307,12 @@ class Studio:
 
 
 class BasaltStudio(Studio):
-    registry_capacity = 8
     managed_prefix = "studio."
     legacy_names = {name: f"language__{name}" for name in ("simple", "ornate", "debias")}
 
     def configure_axes(self):
+        if self.settings.basalt_registry_capacity < 1:
+            raise ValueError("STUDIO_BASALT_REGISTRY_CAPACITY must be positive.")
         if not self.settings.basalt_directory.is_absolute():
             raise ValueError("STUDIO_BASALT_VECTOR_DIR must be an absolute path on the Basalt host.")
         self.axes = [
@@ -375,10 +386,13 @@ class BasaltStudio(Studio):
              if name not in active and name not in collisions and vector.name == self.managed_prefix + name),
             key=lambda vector: (vector.scale != 0, vector.id),
         )
-        free = max(0, self.registry_capacity - len(vectors))
+        capacity = self.settings.basalt_registry_capacity
+        free = max(0, capacity - len(vectors))
         to_reclaim = max(0, len(missing) - free)
         if to_reclaim > len(reclaimable):
-            raise HTTPException(422, "Basalt has eight registry slots. Use fewer vectors or free unused slots upstream.")
+            raise HTTPException(
+                422, f"Basalt has {capacity} registry slots. Use fewer vectors or free unused slots upstream."
+            )
 
         expected = {vector.id: vector for vector in vectors}
         for vector in reclaimable[:to_reclaim]:

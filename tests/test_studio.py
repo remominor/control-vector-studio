@@ -207,7 +207,8 @@ class FakeBasalt:
         self.applies = []
         self.loads = []
         self.unloads = []
-        self.next_id = 30
+        self.next_id = 100
+        self.capacity = 32
 
     def handle(self, request):
         assert request.headers["Authorization"] == "Bearer test-token"
@@ -217,7 +218,7 @@ class FakeBasalt:
             return httpx.Response(200, json=self.vectors)
         changes = json.loads(request.content)
         if request.url.path == BASALT_ENDPOINT + "/load":
-            assert len(self.vectors) < 8
+            assert len(self.vectors) < self.capacity
             self.loads.append(changes)
             self.next_id += 1
             vector = {**changes, "id": self.next_id, "applied": False}
@@ -313,6 +314,9 @@ def test_basalt_loads_poles_projections_and_mean_differences_from_remote_path(ba
 
 def test_basalt_rejects_over_capacity_and_reclaims_only_studio_registrations(basalt_rig):
     client, upstream = basalt_rig
+    upstream.capacity = 8
+    studio = client.app.state.studio
+    studio.settings = replace(studio.settings, basalt_registry_capacity=8)
     first_mix = {
         "character_focus": 25, "character_focus_debias": 25,
         "empathy_vs_sociopathy": -25, "honesty_vs_machiavellianism": 25,
@@ -338,3 +342,58 @@ def test_basalt_rejects_over_capacity_and_reclaims_only_studio_registrations(bas
     result = update(client, state(client), **first_mix, storytelling_mean_difference=15)
     assert off.status_code == 200 and result.status_code == 422
     assert external_id not in upstream.unloads
+
+
+def test_remote_gemma_does_not_need_vector_files_in_studio(tmp_path, monkeypatch):
+    directory = tmp_path / "engine-only"
+    monkeypatch.setenv("STUDIO_BACKEND", "gemma")
+    monkeypatch.setenv("STUDIO_MODEL", "")
+    monkeypatch.setenv("STUDIO_VECTOR_DIR", str(directory))
+    monkeypatch.setenv("STUDIO_CHECK_LOCAL_VECTORS", "0")
+    upstream = FakeServer()
+    with TestClient(
+        create_app(transport=httpx.MockTransport(upstream.handle), preset_path=tmp_path / "presets.json"),
+        base_url="http://localhost",
+    ) as client:
+        observed = state(client)
+        assert observed["model"] == "wicked-stuff-vector"
+        assert all(not axis["missing"] for axis in observed["axes"])
+        assert not directory.exists()
+
+        result = update(client, observed, language=-35)
+        assert result.status_code == 200, result.text
+        loaded_paths = {body["path"] for method, path, body in upstream.requests if path == ENDPOINT + "/load"}
+        assert loaded_paths == {
+            str(directory / "gemma-4-31B-it-language__simple.gguf"),
+            str(directory / "gemma-4-31B-it-language__debias.gguf"),
+        }
+        assert result.json()["strengths"]["language"] == -35
+
+
+@pytest.mark.parametrize("preload", [False, True])
+def test_basalt_supports_large_mixes_and_full_stage7_registry(basalt_rig, preload):
+    client, upstream = basalt_rig
+    if preload:
+        # The Stage 7 manifest keeps the three original language aliases.
+        for name, mode in BASALT_VECTORS.items():
+            if name in {"language__simple", "language__ornate", "language__debias"}:
+                continue
+            upstream.vectors.append({
+                "id": 30 + len(upstream.vectors), "name": name, "path": f"/collection/{name}.gguf",
+                "mode": mode, "scale": 0,
+            })
+
+    initial = state(client)
+    mix = dict.fromkeys(initial["strengths"], 25)
+    forward = update(client, initial, **mix)
+    assert forward.status_code == 200, forward.text
+    assert forward.json()["strengths"] == mix
+    assert len(upstream.applies[-1]) == 24
+    assert len(upstream.loads) == (0 if preload else 22)
+
+    other_direction = dict.fromkeys(mix, -25)
+    reverse = update(client, forward.json(), **other_direction)
+    assert reverse.status_code == 200, reverse.text
+    assert reverse.json()["strengths"] == other_direction
+    assert len(upstream.vectors) == 32
+    assert not upstream.unloads
