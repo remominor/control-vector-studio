@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from studio.catalog import AXES
+from studio.catalog import AXES, BASALT_VECTORS
 from studio.main import Settings, create_app
 
 
@@ -205,6 +205,9 @@ class FakeBasalt:
             {"id": 23, "name": "debias", "path": "/remote/debias.gguf", "mode": "project", "scale": 0},
         ]
         self.applies = []
+        self.loads = []
+        self.unloads = []
+        self.next_id = 30
 
     def handle(self, request):
         assert request.headers["Authorization"] == "Bearer test-token"
@@ -212,8 +215,20 @@ class FakeBasalt:
             return httpx.Response(200, json={"data": [{"id": BASALT_MODEL, "status": {"value": "loaded"}}]})
         if request.url.path == BASALT_ENDPOINT:
             return httpx.Response(200, json=self.vectors)
-        assert request.url.path == BASALT_ENDPOINT + "/apply"
         changes = json.loads(request.content)
+        if request.url.path == BASALT_ENDPOINT + "/load":
+            assert len(self.vectors) < 8
+            self.loads.append(changes)
+            self.next_id += 1
+            vector = {**changes, "id": self.next_id, "applied": False}
+            self.vectors.append(vector)
+            return httpx.Response(200, json={"success": True, **vector})
+        if request.url.path == BASALT_ENDPOINT + "/unload":
+            vector_id = changes["id"]
+            self.unloads.append(vector_id)
+            self.vectors = [vector for vector in self.vectors if vector["id"] != vector_id]
+            return httpx.Response(200, json={"success": True, "id": vector_id})
+        assert request.url.path == BASALT_ENDPOINT + "/apply"
         self.applies.append(changes)
         by_id = {entry["id"]: entry["scale"] for entry in changes}
         for vector in self.vectors:
@@ -231,6 +246,7 @@ def basalt_rig(tmp_path, monkeypatch):
     monkeypatch.setenv("STUDIO_MULTI_AXIS", "1")
     monkeypatch.setenv("STUDIO_UPSTREAM_TOKEN", "test-token")
     monkeypatch.setenv("STUDIO_ALLOWED_HOSTS", "unraid.lan")
+    monkeypatch.setenv("STUDIO_BASALT_VECTOR_DIR", "/collection")
     upstream = FakeBasalt()
     with TestClient(
         create_app(transport=httpx.MockTransport(upstream.handle)),
@@ -244,14 +260,15 @@ def test_basalt_direction_switch_clears_previous_vector_and_restores_preset(basa
     assert client.get("/").status_code == 200
     assert client.get("/", headers={"Host": "other.lan"}).status_code == 400
     observed = state(client)
-    assert observed["strengths"] == {"language": 0, "debias": 0}
+    assert len(observed["strengths"]) == 24
+    assert set(observed["strengths"].values()) == {0}
     assert all(not axis["missing"] for axis in observed["axes"])
 
     simple = update(client, observed, language=-35, debias=-25).json()
-    assert simple["strengths"] == {"language": -35, "debias": -25}
+    assert simple["strengths"] == observed["strengths"] | {"language": -35, "debias": -25}
     assert client.put("/api/presets/1", json={"revision": simple["revision"]}).status_code == 200
     ornate = update(client, simple, language=40).json()
-    assert ornate["strengths"] == {"language": 40, "debias": 0}
+    assert ornate["strengths"] == observed["strengths"] | {"language": 40}
     assert upstream.applies[-1] == [{"id": 7, "scale": 0}, {"id": 12, "scale": 0.4}, {"id": 23, "scale": 0}]
 
     preset = client.get("/api/presets").json()["1"]
@@ -265,7 +282,7 @@ def test_basalt_reports_missing_projection_and_protects_external_steering(basalt
     client, upstream = basalt_rig
     upstream.vectors[2]["mode"] = "add"
     observed = state(client)
-    assert observed["axes"][1]["missing"] == ["debias"]
+    assert observed["axes"][1]["missing"] == ["language__debias"]
     assert update(client, observed, debias=25).status_code == 422
 
     upstream.vectors.append({"id": 42, "name": "external", "path": "/remote/external.gguf", "scale": 0.5})
@@ -273,3 +290,51 @@ def test_basalt_reports_missing_projection_and_protects_external_steering(basalt
     assert observed["conflict"]
     assert update(client, observed, language=25).status_code == 409
     assert not upstream.applies
+
+
+def test_basalt_loads_poles_projections_and_mean_differences_from_remote_path(basalt_rig):
+    client, upstream = basalt_rig
+    requested = {
+        "character_focus": 45,
+        "character_focus_debias": 25,
+        "character_focus_mean_difference": -25,
+    }
+    initial = state(client)
+    reply = update(client, initial, **requested)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["strengths"] == initial["strengths"] | requested
+    assert upstream.loads == [
+        {"path": f"/collection/character_focus__{part}.gguf",
+         "name": f"studio.character_focus__{part}", "mode": mode, "scale": 0, "layer_start": 2, "layer_end": 38}
+        for part, mode in [("debias", "project"), ("dialogue", "add"), ("mean-difference", "add")]
+    ]
+    assert len(BASALT_VECTORS) == 32
+
+
+def test_basalt_rejects_over_capacity_and_reclaims_only_studio_registrations(basalt_rig):
+    client, upstream = basalt_rig
+    first_mix = {
+        "character_focus": 25, "character_focus_debias": 25,
+        "empathy_vs_sociopathy": -25, "honesty_vs_machiavellianism": 25,
+        "storytelling": 25,
+    }
+    initial = state(client)
+    assert update(client, initial, **first_mix, storytelling_debias=25).status_code == 422
+    assert not upstream.loads and not upstream.unloads and not upstream.applies
+    full = update(client, initial, **first_mix)
+    assert full.status_code == 200, full.text
+    assert len(upstream.vectors) == 8
+    runtime_ids = {vector["id"] for vector in upstream.vectors if vector["name"].startswith("studio.")}
+    switched = update(client, full.json(), **(first_mix | {"storytelling": -25}))
+    assert switched.status_code == 200, switched.text
+    assert len(upstream.unloads) == 1
+    assert upstream.unloads[0] in runtime_ids
+    assert switched.json()["strengths"]["storytelling"] == -25
+
+    off = update(client, switched.json())
+    external_id = next(vector["id"] for vector in upstream.vectors if vector["id"] not in {7, 12, 23})
+    foreign = next(vector for vector in upstream.vectors if vector["id"] == external_id)
+    foreign["name"] = "other-client"
+    result = update(client, state(client), **first_mix, storytelling_mean_difference=15)
+    assert off.status_code == 200 and result.status_code == 422
+    assert external_id not in upstream.unloads

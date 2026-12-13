@@ -26,7 +26,45 @@ AXES = (
 )
 
 
-BASALT_AXES = (
+@dataclass(frozen=True)
+class BasaltControl:
+    axis: Axis
+    negative: str | None
+    positive: str
+
+    def scales(self, strength: int) -> dict[str, int]:
+        if self.negative is None:
+            return {self.positive: strength}
+        return {self.negative: max(-strength, 0), self.positive: max(strength, 0)}
+
+
+BASALT_PAIRS = (
     Axis("language", "Language", "Simple", "Ornate"),
-    Axis("debias", "Debias projection", "Amplify direction", "Reduce direction"),
+    *AXES[:5],
+    Axis("character_focus", "Character focus", "Narration", "Dialogue"),
+    AXES[7],
 )
+
+
+def basalt_controls():
+    for axis in BASALT_PAIRS:
+        prefix = f"{axis.key}__"
+        yield BasaltControl(axis, prefix + axis.left.lower(), prefix + axis.right.lower())
+        projection = Axis(
+            "debias" if axis.key == "language" else f"{axis.key}_debias",
+            f"{axis.label} · Debias", "Amplify direction", "Reduce direction",
+        )
+        yield BasaltControl(projection, None, prefix + "debias")
+        difference = Axis(
+            f"{axis.key}_mean_difference", f"{axis.label} · Mean difference",
+            "Negative", "Positive",
+        )
+        yield BasaltControl(difference, None, prefix + "mean-difference")
+
+
+BASALT_CONTROLS = tuple(basalt_controls())
+BASALT_AXES = tuple(control.axis for control in BASALT_CONTROLS)
+BASALT_VECTORS = {
+    name: "project" if name.endswith("__debias") else "add"
+    for control in BASALT_CONTROLS for name in control.scales(0)
+}

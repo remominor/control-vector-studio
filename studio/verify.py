@@ -87,9 +87,8 @@ async def smoke_test(settings):
                     ))
                     await generate(f"{axis.label} / {direction}")
             if settings.multi_axis:
-                observed = await studio.update(Update(
-                    revision=observed["revision"], strengths=dict.fromkeys(zero, 25),
-                ))
+                combined = zero | {"language": 25, "debias": 25} if settings.backend == "basalt" else dict.fromkeys(zero, 25)
+                observed = await studio.update(Update(revision=observed["revision"], strengths=combined))
                 await generate("Combined")
             observed = await studio.update(Update(revision=observed["revision"], strengths=zero))
             await generate("After reset")

@@ -3,6 +3,7 @@ const elements = Object.fromEntries(
     .map(id => [id, document.getElementById(id)])
 );
 const rows = new Map();
+const groups = new Map();
 const statusLabels = {
   loaded: "Model loaded",
   unloaded: "Model unloaded",
@@ -79,7 +80,24 @@ function adopt(next, keepDraft = false) {
       schedule();
     });
     rows.set(axis.key, {row, input, output});
-    elements.axes.append(row);
+    if (!axis.group) {
+      elements.axes.append(row);
+      continue;
+    }
+    if (!groups.has(axis.group)) {
+      const group = document.createElement("div");
+      group.className = "axis-group";
+      const advanced = document.createElement("details");
+      const label = document.createElement("summary");
+      label.textContent = "Debias and mean difference";
+      advanced.append(label);
+      group.append(advanced);
+      elements.axes.append(group);
+      groups.set(axis.group, {group, advanced});
+    }
+    const {group, advanced} = groups.get(axis.group);
+    if (axis.advanced) advanced.append(row);
+    else group.prepend(row);
   }
 }
 
@@ -155,7 +173,7 @@ function render() {
     const preset = presets?.[slot];
     const count = state?.axes.filter(axis => preset?.[axis.key]).length ?? 0;
     description.textContent = !presets ? "Unavailable"
-      : !preset ? "Empty" : count === 1 ? "1 active axis" : `${count} active axes`;
+      : !preset ? "Empty" : count === 1 ? "1 active control" : `${count} active controls`;
     save.disabled = !editable || pending || !presets;
     load.disabled = !editable || pending || !preset || (!state.multi_axis && count > 1);
   }

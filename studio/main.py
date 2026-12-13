@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, StrictInt, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from studio.catalog import AXES, BASALT_AXES
+from studio.catalog import AXES, BASALT_AXES, BASALT_CONTROLS, BASALT_VECTORS
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class Settings:
     token: str = ""
     backend: str = "gemma"
     allowed_hosts: tuple[str, ...] = ()
+    basalt_directory: Path = Path("/mnt/storage/models/qwen4-35b-a3b/vectors")
 
     @classmethod
     def from_env(cls):
@@ -44,6 +45,7 @@ class Settings:
             multi_axis=os.getenv("STUDIO_MULTI_AXIS", "1" if backend == "basalt" else "0") == "1",
             token=os.getenv("STUDIO_UPSTREAM_TOKEN", ""),
             backend=backend,
+            basalt_directory=Path(os.getenv("STUDIO_BASALT_VECTOR_DIR", str(defaults.basalt_directory))),
             allowed_hosts=tuple(
                 host.strip() for host in os.getenv("STUDIO_ALLOWED_HOSTS", "").split(",") if host.strip()
             ),
@@ -98,6 +100,7 @@ class Vector(BaseModel):
     applied: bool = True
     name: str | None = None
     mode: str | None = None
+    fingerprint: str | None = None
 
 
 class UpstreamError(Exception):
@@ -294,60 +297,113 @@ class Studio:
 
 
 class BasaltStudio(Studio):
-    vector_modes = {"simple": "add", "ornate": "add", "debias": "project"}
+    registry_capacity = 8
+    managed_prefix = "studio."
+    legacy_names = {name: f"language__{name}" for name in ("simple", "ornate", "debias")}
 
     def configure_axes(self):
-        self.axes = [asdict(axis) for axis in BASALT_AXES]
+        if not self.settings.basalt_directory.is_absolute():
+            raise ValueError("STUDIO_BASALT_VECTOR_DIR must be an absolute path on the Basalt host.")
+        self.axes = [
+            {**asdict(axis), "group": BASALT_AXES[index - index % 3].key, "advanced": index % 3 != 0}
+            for index, axis in enumerate(BASALT_AXES)
+        ]
+        self.paths = {
+            name: str(self.settings.basalt_directory / f"{name}.gguf") for name in BASALT_VECTORS
+        }
+        self.names_by_path = {path: name for name, path in self.paths.items()}
 
     def registered_vectors(self, vectors):
-        return {
-            vector.name: vector for vector in vectors
-            if vector.name in self.vector_modes and self.vector_modes[vector.name] == vector.mode
-        }
+        registered = {}
+        collisions = set()
+        for vector in vectors:
+            name = self.names_by_path.get(vector.path)
+            legacy = self.legacy_names.get(vector.name)
+            if legacy and Path(vector.path).name in {f"{vector.name}.gguf", f"{legacy}.gguf"}:
+                name = legacy
+            if name is None:
+                continue
+            if name in registered or BASALT_VECTORS[name] != vector.mode:
+                collisions.add(name)
+            else:
+                registered[name] = vector
+        return registered, collisions
 
     def vector_state(self, vectors):
-        registered = self.registered_vectors(vectors)
-        named = [vector for vector in vectors if vector.name in self.vector_modes]
-        conflict = len({vector.name for vector in named}) != len(named)
-        scales = dict.fromkeys(self.vector_modes, 0)
-        for vector in vectors:
-            if vector.scale == 0:
-                continue
-            if registered.get(vector.name) != vector:
-                conflict = True
+        registered, collisions = self.registered_vectors(vectors)
+        conflict = False
+        scales = dict.fromkeys(BASALT_VECTORS, 0)
+        for name, vector in registered.items():
+            if not vector.scale:
                 continue
             magnitude = vector.scale * 100
-            if not -100.001 <= magnitude <= 100.001:
-                conflict = True
-                continue
-            strength = round(magnitude)
+            strength = round(magnitude) if abs(magnitude) <= 100.001 else 0
             if (
                 not strength or strength % 5 or not math.isclose(magnitude, strength, abs_tol=0.001)
-                or not vector.applied or (vector.name != "debias" and strength < 0)
+                or not vector.applied
             ):
                 conflict = True
                 continue
-            scales[vector.name] = strength
-        axes = [
-            {**self.axes[0], "missing": [name for name in ("simple", "ornate") if name not in registered]},
-            {**self.axes[1], "missing": [] if "debias" in registered else ["debias"]},
-        ]
-        strengths = {"language": scales["ornate"] - scales["simple"], "debias": scales["debias"]}
-        return axes, strengths, conflict or bool(scales["simple"] and scales["ornate"])
+            scales[name] = strength
+        known_ids = {vector.id for name, vector in registered.items() if name not in collisions}
+        conflict |= any(vector.scale != 0 and vector.id not in known_ids for vector in vectors)
+
+        axes = []
+        strengths = {}
+        for control, axis in zip(BASALT_CONTROLS, self.axes):
+            positive = scales[control.positive]
+            negative = scales.get(control.negative, 0)
+            if control.negative and (positive < 0 or negative < 0 or bool(positive and negative)):
+                conflict = True
+            strengths[control.axis.key] = positive - negative
+            axes.append({**axis, "missing": sorted(collisions.intersection(control.scales(0)))})
+        return axes, strengths, conflict
 
     async def apply_strengths(self, strengths, vectors):
-        registered = self.registered_vectors(vectors)
-        language = strengths["language"]
-        if language and not {"simple", "ornate"} <= registered.keys():
-            raise HTTPException(422, "The Basalt registry must contain simple and ornate additive vectors.")
-        if strengths["debias"] and "debias" not in registered:
-            raise HTTPException(422, "The Basalt registry is missing the debias projection.")
+        desired = {
+            name: scale / 100
+            for control in BASALT_CONTROLS
+            for name, scale in control.scales(strengths[control.axis.key]).items()
+        }
+        registered, collisions = self.registered_vectors(vectors)
+        active = {name for name, scale in desired.items() if scale}
+        if blocked := active & collisions:
+            raise HTTPException(422, f"Conflicting registry entries for {', '.join(sorted(blocked))}.")
+        missing = sorted(active - registered.keys())
+        reclaimable = sorted(
+            (vector for name, vector in registered.items()
+             if name not in active and name not in collisions and vector.name == self.managed_prefix + name),
+            key=lambda vector: (vector.scale != 0, vector.id),
+        )
+        free = max(0, self.registry_capacity - len(vectors))
+        to_reclaim = max(0, len(missing) - free)
+        if to_reclaim > len(reclaimable):
+            raise HTTPException(422, "Basalt has eight registry slots. Use fewer vectors or free unused slots upstream.")
 
-        desired = {"simple": max(0, -language), "ornate": max(0, language), "debias": strengths["debias"]}
+        expected = {vector.id: vector for vector in vectors}
+        for vector in reclaimable[:to_reclaim]:
+            await self.request("POST", f"{self.endpoint}/unload", json={"id": vector.id})
+            del expected[vector.id]
+        for name in missing:
+            await self.request("POST", f"{self.endpoint}/load", json={
+                "path": self.paths[name], "name": self.managed_prefix + name,
+                "mode": BASALT_VECTORS[name], "scale": 0, "layer_start": 2, "layer_end": 38,
+            })
+        if missing:
+            refreshed = await self.inventory()
+            registered, collisions = self.registered_vectors(refreshed)
+            loaded = {registered[name].id for name in missing if name in registered}
+            if (
+                not active <= registered.keys() or active & collisions or len(loaded) != len(missing)
+                or {vector.id: vector for vector in refreshed if vector.id not in loaded} != expected
+                or any(vector.scale for vector in refreshed if vector.id in loaded)
+            ):
+                raise UpstreamError("The vector registry changed while preparing the update. Refresh before retrying.")
+
         changes = [
-            {"id": vector.id, "scale": desired[name] / 100}
+            {"id": vector.id, "scale": desired[name]}
             for name, vector in registered.items()
-            if not math.isclose(vector.scale, desired[name] / 100, abs_tol=0.00001)
+            if name not in collisions and not math.isclose(vector.scale, desired[name], abs_tol=0.00001)
         ]
         if changes:
             await self.request("POST", f"{self.endpoint}/apply", json=changes)

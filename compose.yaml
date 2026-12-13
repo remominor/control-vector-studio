@@ -7,6 +7,7 @@ services:
     environment:
       STUDIO_BACKEND: basalt
       STUDIO_MODEL: ${STUDIO_MODEL:-basalt-qwen4-35b-vector}
+      STUDIO_BASALT_VECTOR_DIR: ${STUDIO_BASALT_VECTOR_DIR:-/mnt/storage/models/qwen4-35b-a3b/vectors}
       STUDIO_UPSTREAM_URL: ${STUDIO_UPSTREAM_URL:?Set the llama-swap base URL in .env}
       STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
       STUDIO_UPSTREAM_TOKEN: ${STUDIO_UPSTREAM_TOKEN:-}

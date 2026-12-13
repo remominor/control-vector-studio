@@ -18,7 +18,11 @@ docker compose up -d --build
 
 Open `http://<unraid-lan-address>:8765`. The Studio UI grants steering control to clients that can reach it, so publish it only on your trusted LAN. Click **Connect** if the model is cold. That can start the model and swap out another one. **Refresh** reconciles the current steering, **Reset all** clears Studio-managed steering, and the four preset slots save or apply complete mixes.
 
-The Compose setup defaults to Basalt and the model ID `basalt-qwen4-35b-vector`. Studio reads the preloaded `simple`, `ornate`, and `debias` vectors through `/upstream/<model>/control-vectors`. The Basalt host keeps the model files and vector manifest. The Studio host needs HTTPS access to llama-swap, including that upstream route. Use `STUDIO_MODEL` if your llama-swap model ID differs.
+The Compose setup defaults to Basalt and the model ID `basalt-qwen4-35b-vector`. Studio exposes all 32 vectors in the Qwen4 collection through `/upstream/<model>/control-vectors`. Each of the eight axes has a slider for its two directions and an expandable section for its debias projection and signed mean difference.
+
+Basalt needs the collection under a configured `--steer-dir`. Studio uses `/mnt/storage/models/qwen4-35b-a3b/vectors` by default and loads files on demand at layers 2–38. Set `STUDIO_BASALT_VECTOR_DIR` if that absolute path differs on the **Basalt host**. The Studio container needs HTTPS access to llama-swap, with no GGUF mount.
+
+Basalt has eight registry slots. If the original three language vectors are preloaded, five slots remain for other files. Studio first reclaims inactive entries it registered. When a complete replacement mix needs more space, Studio can also unload its own entries that the new mix turns off. It leaves preloaded vectors and registrations from other clients in place. A mix that will not fit is rejected before changing steering. Use `STUDIO_MODEL` if your llama-swap model ID differs.
 
 GitHub Actions tests the image and publishes it to GHCR on each push. Images are tagged with the full commit SHA. Pushes to `main` also update `latest`. The Git deployment above builds from your checkout and works independently of registry access.
 

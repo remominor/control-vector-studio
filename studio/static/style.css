@@ -41,6 +41,10 @@ button.primary:hover:not(:disabled) { background: #adf5d8; }
 h2 { font-size: 1rem; font-weight: 650; }
 .axis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); background: var(--line); gap: 1px; }
 .axis { padding: 15px 20px 17px; background: var(--surface); min-width: 0; }
+.axis-group { background: var(--surface); min-width: 0; }
+.axis-group details { border-top: 1px solid var(--line); }
+.axis-group summary { padding: 10px 20px; cursor: pointer; font-size: .78rem; }
+.axis-group details .axis { border-top: 1px solid var(--line); }
 .axis-head, .ends { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .axis label { font-size: .84rem; font-weight: 620; }
 output { color: var(--muted); font-size: .73rem; min-width: 47px; text-align: center; background: #222c3c; border-radius: 5px; padding: 4px 5px; white-space: nowrap; }
