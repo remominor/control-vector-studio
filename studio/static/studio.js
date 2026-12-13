@@ -1,0 +1,268 @@
+const elements = Object.fromEntries(
+  ["axes", "connection", "model", "backend", "mode", "reset", "connect", "refresh", "count", "confirmed", "feedback"]
+    .map(id => [id, document.getElementById(id)])
+);
+const rows = new Map();
+const statusLabels = {
+  loaded: "Model loaded",
+  unloaded: "Model unloaded",
+  missing: "Model missing",
+  unreachable: "Connection error",
+  loading: "Model starting",
+  available: "Ready to connect",
+};
+
+let state;
+let draft = {};
+let timer;
+let busy = false;
+let sending = false;
+let error = "";
+let queued = false;
+let presets;
+let presetMessage = "";
+const presetFeedback = document.getElementById("preset-feedback");
+const presetRows = [];
+
+for (let slot = 1; slot <= 4; slot++) {
+  const row = document.createElement("div");
+  row.className = "preset";
+  const name = document.createElement("span");
+  name.className = "preset-name";
+  name.textContent = `Preset ${slot}`;
+  const description = document.createElement("small");
+  name.append(description);
+  row.append(name);
+  for (const [label, action] of [["Save", savePreset], ["Load", loadPreset]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.setAttribute("aria-label", `${label} preset ${slot}`);
+    button.addEventListener("click", () => action(slot));
+    row.append(button);
+  }
+  const [save, load] = row.querySelectorAll("button");
+  presetRows.push({slot, save, load, description});
+  document.getElementById("presets").append(row);
+}
+
+async function request(path, options) {
+  const response = await fetch(path, {cache: "no-store", ...options});
+  if (!response.ok) {
+    const {detail} = await response.json().catch(() => ({}));
+    throw new Error(typeof detail === "string" ? detail : `Request failed (HTTP ${response.status}).`);
+  }
+  return response.json();
+}
+
+function adopt(next, keepDraft = false) {
+  state = next;
+  if (!keepDraft) draft = {...next.strengths};
+  for (const axis of next.axes) {
+    if (rows.has(axis.key)) continue;
+    const row = document.querySelector("#axis-template").content.firstElementChild.cloneNode(true);
+    const input = row.querySelector("input");
+    const output = row.querySelector("output");
+    input.id = `axis-${axis.key}`;
+    output.setAttribute("for", input.id);
+    row.querySelector("label").htmlFor = input.id;
+    row.querySelector("label").textContent = axis.label;
+    const [left, right] = row.querySelectorAll(".ends span");
+    left.textContent = axis.left;
+    right.textContent = axis.right;
+    input.addEventListener("input", () => {
+      const value = Number(input.value);
+      if (value && !state.multi_axis) {
+        for (const key of Object.keys(draft)) draft[key] = 0;
+      }
+      draft[axis.key] = value;
+      schedule();
+    });
+    rows.set(axis.key, {row, input, output});
+    elements.axes.append(row);
+  }
+}
+
+function render() {
+  const loaded = state?.status === "loaded";
+  const editable = loaded && !busy && !state.conflict && !state.uncertain;
+  const pending = sending || queued;
+  elements.model.textContent = state?.model ?? "";
+  elements.backend.textContent = state ? (state.backend === "basalt" ? "Basalt" : "ik_llama.cpp") : "";
+  elements.connection.dataset.state = state?.status ?? "offline";
+  elements.connection.textContent = statusLabels[state?.status] ?? "Checking model";
+  elements.refresh.disabled = busy || pending;
+  elements.connect.hidden = !["unloaded", "available", "loading"].includes(state?.status);
+  elements.connect.disabled = busy || pending;
+  elements.mode.textContent = state?.multi_axis
+    ? "Choose a direction and strength on any axis."
+    : "One axis at a time until combined steering is verified.";
+  elements.reset.disabled = !editable || ![...Object.values(draft), ...Object.values(state.strengths)].some(Boolean);
+
+  const active = [];
+  for (const axis of state?.axes ?? []) {
+    const {row, input, output} = rows.get(axis.key);
+    const value = draft[axis.key];
+    const direction = value < 0 ? axis.left : axis.right;
+    const strength = Math.abs(value).toString() + "%";
+    input.value = value;
+    input.disabled = !editable || axis.missing.length > 0;
+    input.setAttribute("aria-valuetext", value ? `${direction}, ${strength}` : "Off");
+    output.textContent = value ? strength : "Off";
+    row.dataset.side = value < 0 ? "left" : value > 0 ? "right" : "off";
+    const missing = row.querySelector(".missing");
+    missing.hidden = axis.missing.length === 0;
+    missing.textContent = axis.missing.length ? `Vectors unavailable: ${axis.missing.join(", ")}` : "";
+    if (state.strengths[axis.key]) active.push(axis);
+  }
+  elements.count.textContent = loaded && !state.conflict && !state.uncertain ? active.length : "—";
+  elements.confirmed.replaceChildren();
+  if (!loaded || state.conflict || state.uncertain || !active.length) {
+    elements.confirmed.textContent = !loaded ? "Connect to view model steering."
+      : state.conflict ? "An external vector configuration is active."
+      : state.uncertain ? "Steering state needs confirmation."
+      : "All steering axes are off.";
+  } else {
+    const list = document.createElement("ul");
+    for (const axis of active) {
+      const value = state.strengths[axis.key];
+      const item = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = value < 0 ? axis.left : axis.right;
+      const label = document.createElement("small");
+      label.textContent = axis.label;
+      name.append(label);
+      const strength = document.createElement("span");
+      strength.className = value > 0 ? "strength right" : "strength";
+      strength.textContent = (Math.abs(value) / 100).toFixed(2);
+      item.append(name, strength);
+      list.append(item);
+    }
+    elements.confirmed.append(list);
+  }
+
+  let message = error || state?.message || "";
+  if (!message) {
+    if (busy) message = "Checking llama-swap…";
+    else if (pending) message = "Applying changes…";
+    else if (state?.conflict) message = "Restore a studio-compatible vector configuration upstream, then refresh.";
+    else if (state?.status === "missing") message = `${state.model} is absent from the llama-swap model list.`;
+    else if (state?.status === "unloaded") message = "Connecting starts the model and may swap out another model.";
+  }
+  elements.feedback.textContent = message;
+  elements.feedback.dataset.error = Boolean(error || state?.message || state?.conflict);
+  for (const {slot, save, load, description} of presetRows) {
+    const preset = presets?.[slot];
+    const count = state?.axes.filter(axis => preset?.[axis.key]).length ?? 0;
+    description.textContent = !presets ? "Unavailable"
+      : !preset ? "Empty" : count === 1 ? "1 active axis" : `${count} active axes`;
+    save.disabled = !editable || pending || !presets;
+    load.disabled = !editable || pending || !preset || (!state.multi_axis && count > 1);
+  }
+  presetFeedback.textContent = presetMessage;
+}
+
+async function savePreset(slot) {
+  busy = true;
+  presetMessage = "";
+  render();
+  try {
+    presets = await request(`/api/presets/${slot}`, {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({revision: state.revision}),
+    });
+    presetMessage = `Saved preset ${slot}.`;
+  } catch (failure) {
+    presetMessage = failure.message;
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+function loadPreset(slot) {
+  const saved = presets[slot];
+  draft = Object.fromEntries(state.axes.map(({key}) => [key, saved[key] ?? 0]));
+  presetMessage = "";
+  schedule(0);
+}
+
+async function refreshPresets() {
+  try {
+    presets = await request("/api/presets");
+  } catch (failure) {
+    presets = undefined;
+    presetMessage = failure.message;
+  }
+  render();
+}
+
+async function refresh(connect = false) {
+  if (busy || sending || queued) return;
+  busy = true;
+  error = "";
+  presetMessage = "";
+  render();
+  try {
+    adopt(connect
+      ? await request("/api/connect", {method: "POST", headers: {"X-Studio-Action": "connect"}})
+      : await request("/api/state"));
+  } catch (failure) {
+    error = failure.message;
+    if (state) adopt({...state, status: "unreachable", strengths: Object.fromEntries(
+      state.axes.map(axis => [axis.key, 0])
+    )});
+  } finally {
+    await refreshPresets();
+    busy = false;
+    render();
+  }
+}
+
+function schedule(delay = 220) {
+  error = "";
+  queued = true;
+  clearTimeout(timer);
+  timer = setTimeout(flush, delay);
+  render();
+}
+
+async function flush() {
+  if (sending || !queued) return;
+  queued = false;
+  sending = true;
+  const strengths = {...draft};
+  render();
+  try {
+    const next = await request("/api/steering", {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({strengths, revision: state.revision}),
+    });
+    adopt(next, queued);
+  } catch (failure) {
+    error = failure.message;
+    busy = true;
+    queued = false;
+    clearTimeout(timer);
+    try {
+      adopt(await request("/api/state"));
+    } catch {
+      adopt({...state, uncertain: true});
+    }
+  } finally {
+    sending = false;
+    busy = false;
+    render();
+    if (queued) schedule(0);
+  }
+}
+
+elements.refresh.addEventListener("click", () => refresh());
+elements.connect.addEventListener("click", () => refresh(true));
+elements.reset.addEventListener("click", () => {
+  for (const key of Object.keys(draft)) draft[key] = 0;
+  schedule(0);
+});
+refresh();

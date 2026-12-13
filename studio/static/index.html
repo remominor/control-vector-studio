@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Control Vector Studio</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/studio.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="brand-name">Control Vector Studio</span>
+      <span id="connection" class="connection" data-state="offline">Checking model</span>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <div>
+        <h1>Model steering</h1>
+        <p><code id="model"></code> <span class="divider">/</span> <span id="backend"></span></p>
+      </div>
+      <div class="actions">
+        <button id="refresh" type="button">Refresh</button>
+        <button id="connect" class="primary" type="button" hidden>Connect</button>
+      </div>
+    </section>
+    <div class="workspace">
+      <section class="panel controls" aria-labelledby="axes-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="axes-heading">Steering axes</h2>
+            <p id="mode">Choose a direction and strength.</p>
+          </div>
+          <button id="reset" type="button" disabled>Reset all</button>
+        </div>
+        <div id="axes" class="axis-grid"></div>
+      </section>
+      <aside aria-labelledby="active-heading">
+        <section class="panel summary">
+          <div class="panel-head">
+            <h2 id="active-heading">Active steering</h2>
+            <span class="count" id="count" aria-label="Active axes">—</span>
+          </div>
+          <div id="confirmed" class="confirmed"></div>
+          <p id="feedback" class="feedback" role="status" aria-live="polite">Checking llama-swap…</p>
+        </section>
+        <section class="panel presets" aria-labelledby="presets-heading">
+          <div class="panel-head"><h2 id="presets-heading">Presets</h2></div>
+          <div id="presets"></div>
+          <p id="preset-feedback" class="feedback" role="status"></p>
+        </section>
+        <p class="shared"><span aria-hidden="true">●</span> Changes affect every chat using this model instance. Cached prompts can retain earlier steering.</p>
+      </aside>
+    </div>
+  </main>
+  <template id="axis-template">
+    <div class="axis">
+      <div class="axis-head"><label></label><output>Off</output></div>
+      <div class="track"><input type="range" min="-100" max="100" step="5" value="0" disabled></div>
+      <div class="ends"><span></span><span></span></div>
+      <p class="missing" hidden>Vectors unavailable</p>
+    </div>
+  </template>
+</body>
+</html>

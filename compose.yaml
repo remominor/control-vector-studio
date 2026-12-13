@@ -1,0 +1,17 @@
+services:
+  studio:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${STUDIO_BIND_ADDRESS:-127.0.0.1}:${STUDIO_PORT:-8765}:8765"
+    environment:
+      STUDIO_BACKEND: basalt
+      STUDIO_MODEL: ${STUDIO_MODEL:-basalt-qwen4-35b-vector}
+      STUDIO_UPSTREAM_URL: ${STUDIO_UPSTREAM_URL:?Set the llama-swap base URL in .env}
+      STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
+      STUDIO_UPSTREAM_TOKEN: ${STUDIO_UPSTREAM_TOKEN:-}
+    volumes:
+      - ${STUDIO_STATE_VOLUME:-studio-state}:/state
+
+volumes:
+  studio-state:

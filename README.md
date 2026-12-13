@@ -1,0 +1,54 @@
+# Control Vector Studio
+
+A local web panel for steering a model through llama-swap. Studio runs as a small CPU-only service and controls the running model's shared steering state. Your chat client can keep using the same model independently.
+
+## Run from Git on Unraid
+
+Clone the repository on the Docker host and copy `.env.example` to `.env`. Set `STUDIO_UPSTREAM_URL` to your llama-swap HTTPS base URL. Set `STUDIO_BIND_ADDRESS` to the Unraid LAN IP and `STUDIO_ALLOWED_HOSTS` to the IP or hostname you enter in the browser. List both, separated by commas, if you use both. The default bind address is loopback.
+
+Set `STUDIO_STATE_VOLUME` to an absolute path under Unraid appdata if you want presets stored there. Create the directory and make it writable by UID and GID 1000. If you omit it, Compose creates a named volume. Keep any upstream bearer token in the local `.env` file.
+
+```sh
+git clone https://github.com/remominor/control-vector-studio.git
+cd control-vector-studio
+cp .env.example .env
+# Edit .env for your LAN and llama-swap service.
+docker compose up -d --build
+```
+
+Open `http://<unraid-lan-address>:8765`. The Studio UI grants steering control to clients that can reach it, so publish it only on your trusted LAN. Click **Connect** if the model is cold. That can start the model and swap out another one. **Refresh** reconciles the current steering, **Reset all** clears Studio-managed steering, and the four preset slots save or apply complete mixes.
+
+The Compose setup defaults to Basalt and the model ID `basalt-qwen4-35b-vector`. Studio reads the preloaded `simple`, `ornate`, and `debias` vectors through `/upstream/<model>/control-vectors`. The Basalt host keeps the model files and vector manifest. The Studio host needs HTTPS access to llama-swap, including that upstream route. Use `STUDIO_MODEL` if your llama-swap model ID differs.
+
+GitHub Actions tests the image and publishes it to GHCR on each push. Images are tagged with the full commit SHA. Pushes to `main` also update `latest`. The Git deployment above builds from your checkout and works independently of registry access.
+
+## Run directly or use Gemma 4
+
+```sh
+uv sync --locked
+STUDIO_BACKEND=basalt STUDIO_UPSTREAM_URL=https://llama-swap.example.net \
+  uv run uvicorn studio.main:app --host 127.0.0.1 --port 8765 --workers 1
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `STUDIO_BACKEND` | Use `basalt` for a preloaded Basalt registry, or `gemma` for ik_llama.cpp and the nine Gemma 4 axes. Direct runs default to `gemma`. |
+| `STUDIO_UPSTREAM_URL` | llama-swap base URL. Direct runs default to `http://127.0.0.1:8080`. |
+| `STUDIO_MODEL` | llama-swap model ID. Defaults to `basalt-qwen4-35b-vector` or `wicked-stuff-vector`, depending on the backend. |
+| `STUDIO_UPSTREAM_TOKEN` | Optional upstream bearer token. |
+| `STUDIO_ALLOWED_HOSTS` | Additional allowed UI hostnames or IPv4 addresses, comma-separated and without ports. |
+| `STUDIO_VECTOR_DIR` | Gemma vector directory, defaulting to `/mnt/storage/models/gemma4/vectors`. Studio and ik_llama.cpp must see these files at the same absolute path. For a Gemma container, mount the directory read-only. |
+| `STUDIO_MULTI_AXIS` | Basalt enables combined steering by default. For Gemma, use `1` after verifying combined steering on the target. |
+
+Use one Studio worker per model so requests share a lock. Basalt and Gemma presets use separate files under `$XDG_STATE_HOME/control-vector-studio`, or `~/.local/state/control-vector-studio` for a direct run. The original Gemma preset file is still used.
+
+## Verify
+
+```sh
+uv run --locked pytest -q
+docker build --target test .
+```
+
+To check the Gemma vector files, run `uv run python -m studio.verify`. To check live steering, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
+
+The Studio API accepts integer percentage points in steps of five. Read the current revision and strengths from `GET /api/state`, then send `{"revision":"…","strengths":{…}}` to `PUT /api/steering`.
