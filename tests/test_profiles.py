@@ -193,3 +193,31 @@ model = "engine"
     adapter = build_studio(profiles[default].settings, None)
     assert adapter.paths["language"]["Simple"] == "/engine/derived/simple-layers-18-26.gguf"
     assert adapter.paths["language"]["Ornate"].endswith("/gemma-4-31B-it-language__ornate.gguf")
+
+
+def test_bridge_profile_accepts_a_plaintext_lan_url(tmp_path, monkeypatch):
+    from studio.config import load_profiles
+
+    monkeypatch.setenv("TEST_BRIDGE_TOKEN", "test-credential")
+    path = tmp_path / "profiles.toml"
+
+    def load(url):
+        path.write_text(f"""
+[profiles.orthia]
+backend = "sensorybridge"
+model = "orthia-31b-sensory"
+steering_url = "{url}"
+steering_token_env = "TEST_BRIDGE_TOKEN"
+""")
+        return load_profiles(Settings(), path)
+
+    profiles, _ = load("https://orthia.example.lan:7777")
+    assert profiles["orthia"].steering_url == "https://orthia.example.lan:7777"
+
+    with pytest.warns(UserWarning, match="plaintext http"):
+        profiles, _ = load("http://192.168.1.50:7777")
+    assert profiles["orthia"].steering_url == "http://192.168.1.50:7777"
+    assert profiles["orthia"].steering_ca_file is None
+
+    with pytest.raises(ValueError, match="http:// or https://"):
+        load("ssh -V orthia.example.lan")

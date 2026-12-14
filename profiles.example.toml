@@ -18,6 +18,10 @@ adopt_legacy_presets = true
 backend = "sensorybridge"
 label = "Orthia"
 model = "orthia-31b-sensory"
-steering_url = "https://orthia.example.lan:7777"
+# Plain HTTP on a trusted LAN. The bearer token is not encrypted in transit, so restrict the
+# listener port to this host in the engine firewall. To serve TLS instead, set
+# SENSORY_TLS_CERT_FILE and SENSORY_TLS_KEY_FILE on the worker, use an https:// URL, and
+# uncomment steering_ca_file with the CA that signed the worker certificate.
+steering_url = "http://orthia.example.lan:7777"
 steering_token_env = "STUDIO_SENSORYBRIDGE_TOKEN"
-steering_ca_file = "/config/orthia-ca.pem"
+# steering_ca_file = "/config/orthia-ca.pem"

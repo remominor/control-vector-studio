@@ -1,8 +1,15 @@
 # SensoryBridge on the Orthia host
 
-The first Orthia profile uses the HTTPS listener in this patch. It serves status and persistent ambient steering with a bearer token. The LAN listener uses a fixed private IP and port and rejects requests for file loading, rebinding, global clear, pulses, and telemetry. Preload approved senses from a local directory when starting the worker.
+The Orthia profile talks to the SensoryBridge listener in the inference worker directly. Vector Studio
+on Unraid sends steering requests to the workstation over the LAN; no relay, tunnel, or reverse proxy
+sits in between. Model lifecycle still goes through llama-swap.
 
-Apply [sensorybridge-lan.patch](sensorybridge-lan.patch) to SensoryBridge at revision `dc7ea14b73bad1851751ffe74fc354148fca02c6` in a separate checkout or branch. [Pinned upstream source](https://github.com/SammCheese/llamacpp-sensorybridge/tree/dc7ea14b73bad1851751ffe74fc354148fca02c6)
+The patch adds an optional authenticated listener: a bearer token on every route, a LAN bind that
+refuses to come up unauthenticated, worker identity that a steering client must echo back, remote
+rebinding off by default, opt-in CORS, and optional TLS. Apply
+[sensorybridge-lan.patch](sensorybridge-lan.patch) to SensoryBridge at revision
+`dc7ea14b73bad1851751ffe74fc354148fca02c6` in a separate checkout or branch.
+[Pinned upstream source](https://github.com/SammCheese/llamacpp-sensorybridge/tree/dc7ea14b73bad1851751ffe74fc354148fca02c6)
 
 ```sh
 git apply --check /path/to/control-vector-studio/deploy/sensorybridge-lan.patch
@@ -11,21 +18,96 @@ cargo test --locked --workspace
 cargo build --locked --release -p sensory_payload
 ```
 
-Configure the Orthia worker's environment. Keep the production configuration in place until an isolated worker passes your tests.
+## Configure the Orthia worker
+
+Keep the production configuration in place until an isolated worker passes your tests.
 
 ```dotenv
 LD_PRELOAD=/path/to/sensorybridge/target/release/libsensory_payload.so
 SENSORY_HOST=192.168.1.50
 SENSORY_PORT=7777
-SENSORY_LAN_MODEL=orthia-31b-sensory
-SENSORY_LAN_TOKEN_FILE=/private/orthia/token
-SENSORY_LAN_CERT_FILE=/private/orthia/cert.pem
-SENSORY_LAN_KEY_FILE=/private/orthia/key.pem
+SENSORY_API_TOKEN_FILE=/etc/sensory/token
+SENSORY_API_MODEL=orthia-31b-sensory
 SENSORY_SENSES_DIR=/path/to/approved/senses
 ```
 
-Use a random token of at least 32 characters and restrict permissions on the token and private key files. Use a certificate with a subject alternative name matching the hostname or IP that Unraid uses. Give Studio the CA certificate and the same token. Restrict port 7777 to the Studio host in the Orthia host firewall. Keep the endpoint on the LAN.
+`SENSORY_HOST` may be a specific LAN address or `0.0.0.0`. A non-loopback bind **requires** a token:
+without one the payload logs the reason and binds `127.0.0.1`, so an unauthenticated worker never
+becomes a network steering endpoint by accident.
 
-Set `SENSORY_LAN_MODEL` to the exact llama-swap model ID in the Studio profile. The listener reports the model, worker instance, and observed inference context. An ambient write checks the worker, context, and last observed ambient revision. A model restart invalidates stale writes.
+Use a random token of at least 32 printable characters. Prefer `SENSORY_API_TOKEN_FILE` over
+`SENSORY_API_TOKEN` so the secret stays out of `ps`, unit files, and container inspection. Restrict
+permissions on the token file. Set `SENSORY_API_MODEL` to the exact llama-swap model ID in the Studio
+profile; the listener reports it as `model_id` and Studio refuses a bridge that belongs to a different
+model. Preload approved senses with `SENSORY_SENSES_DIR` — with a token configured the `injector`
+CLI can no longer reach `/load-dir` or `/rebind` over loopback, because the token applies to every
+route.
 
-The bridge acknowledges settings before the model can upload them. Studio marks an upload confirmed after a successful adapter call for that ambient revision. This confirms the vector reached the inference hook. Behavioral evaluation still needs output comparisons, especially with MTP and prompt-cache reuse.
+Then restrict the port to the Studio host in the workstation firewall:
+
+```sh
+sudo ufw allow from 192.168.1.20 to any port 7777 proto tcp
+sudo ufw deny 7777
+```
+
+## Point Studio at it
+
+In `profiles.toml`, `steering_url` accepts `http://` or `https://`, and the token stays server-side as
+an environment variable name:
+
+```toml
+[profiles.sensorybridge]
+backend = "sensorybridge"
+label = "Orthia"
+model = "orthia-31b-sensory"
+steering_url = "http://192.168.1.50:7777"
+steering_token_env = "STUDIO_SENSORYBRIDGE_TOKEN"
+```
+
+Set `STUDIO_SENSORYBRIDGE_TOKEN` in the local environment. Studio logs a warning at startup when a
+bridge profile uses plaintext `http://`, because the bearer token then travels unencrypted across the
+LAN — the firewall rule above is the compensating control.
+
+To serve TLS instead, set both files on the worker and give Studio the CA it trusts:
+
+```dotenv
+SENSORY_TLS_CERT_FILE=/etc/sensory/cert.pem
+SENSORY_TLS_KEY_FILE=/etc/sensory/key.pem
+```
+
+```toml
+steering_url = "https://orthia.example.lan:7777"
+steering_ca_file = "/config/orthia-ca.pem"
+```
+
+Use a certificate whose subject alternative name matches the hostname or IP Studio connects to. A
+half-configured TLS pair is fatal on purpose: the listener would rather not start than send a token in
+the clear that you asked it to protect.
+
+## Check the listener
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.50:7777/status                        # 401
+curl -s -H "Authorization: Bearer $(cat /etc/sensory/token)" http://192.168.1.50:7777/status    # 200
+```
+
+The authenticated `GET /status` reports `worker_id`, `model_id`, `context`, `ambient_revision`, and
+`uploaded_revision`. Studio sends the first three plus the revision it last read on every ambient
+write; the listener answers `409` when any of them no longer matches, so a write queued for a replaced
+worker cannot land on the new one. `ambient_revision` advances on every accepted ambient write and on
+`POST /clear`, and `uploaded_revision` is the revision the inference hook actually applied — which is
+what Studio shows as "the inference hook confirmed the vector upload".
+
+`POST /rebind` to a non-loopback address is refused with `403`. That is deliberate: bind with
+`SENSORY_HOST` instead of letting a network client widen the listener's reach. `SENSORY_ALLOW_REBIND=1`
+restores the old behavior if you want it. Rebinding on localhost is unchanged.
+
+## What is not exposed
+
+The bridge acknowledges a setting before the model can upload it. Studio marks an upload confirmed
+after a successful adapter call for that ambient revision. Behavioral evaluation still needs output
+comparisons, especially with MTP and prompt-cache reuse.
+
+Pulse controls and telemetry remain outside the Studio-facing feature set; the release uses
+`GET /status` and `POST /ambient` only. `SENSORY_CORS_ALLOW_ORIGIN` stays unset unless a browser page
+on another origin needs to read the API.

@@ -267,6 +267,111 @@ index 2b38888..5da5126 100644
  [[package]]
  name = "zmij"
  version = "1.0.23"
+diff --git a/README.md b/README.md
+index 7bbaf8f..eaf3537 100644
+--- a/README.md
++++ b/README.md
+@@ -120,7 +120,59 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
+ 
+ You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
+ 
+-By default the bridge binds to `http://127.0.0.1:7777` (localhost only). Pass `--host` (defaults to `0.0.0.0`), `--host <ip>`, set `SENSORY_HOST=0.0.0.0`, or call `POST /rebind` at runtime to bind to all interfaces or a specific IP. Set `SENSORY_PORT` in the worker's environment to change the base port; if the port is already occupied (e.g., multiple injected Router Mode workers), the payload automatically scans `base..base+16` and logs the bound URL to the worker console.
++By default the bridge binds to `http://127.0.0.1:7777` (localhost only). Serving another machine
++requires a bearer token, and rebinding to a non-loopback address is disabled by default, so a worker
++can only become a network steering endpoint on purpose. See
++[LAN exposure and authentication](#lan-exposure-and-authentication).
++
++Set `SENSORY_PORT` in the worker's environment to change the base port; if the port is already
++occupied (e.g., multiple injected Router Mode workers), the payload automatically scans
++`base..base+16` and logs the bound URL to the worker console.
++
++### LAN exposure and authentication
++
++| Variable | Effect |
++| --- | --- |
++| `SENSORY_HOST` | Bind address: an IP, `localhost`, or `0.0.0.0` (`all`, `*`). A non-loopback bind requires a token; without one the payload logs why and binds `127.0.0.1` instead. |
++| `SENSORY_PORT` | Base port (default `7777`), scanned upward while busy. |
++| `SENSORY_API_TOKEN` | Bearer token every request must present. At least 32 printable non-space ASCII characters. |
++| `SENSORY_API_TOKEN_FILE` | Same token read from a file, so it stays out of `ps`, service units, and `docker inspect`. Set only one of the two. |
++| `SENSORY_API_MODEL` | The model ID this worker serves, reported as `model_id` so a steering client can prove it reached the worker it intended. |
++| `SENSORY_TLS_CERT_FILE` + `SENSORY_TLS_KEY_FILE` | Serve HTTPS. Both must be set or neither; a half-configured TLS pair is fatal rather than silently plaintext. |
++| `SENSORY_CORS_ALLOW_ORIGIN` | `Access-Control-Allow-Origin` value. An authenticated listener sends none unless you set this, so only same-origin browser pages can read responses. |
++| `SENSORY_ALLOW_REBIND` | `1` lets `POST /rebind` move the listener off loopback. Off by default; bind with `SENSORY_HOST` instead. |
++
++```bash
++# Worker environment for a steering client that runs on another machine
++LD_PRELOAD=/abs/path/target/release/libsensory_payload.so \
++SENSORY_HOST=0.0.0.0 \
++SENSORY_PORT=7777 \
++SENSORY_API_TOKEN="$(cat /etc/sensory/token)" \
++SENSORY_API_MODEL=orthia-31b-sensory \
++llama-server -m orthia.gguf --port 8080
++```
++
++```bash
++TOKEN="$(cat /etc/sensory/token)"
++curl -H "Authorization: Bearer ${TOKEN}" http://192.168.1.50:7777/status
++```
++
++With a token configured, a missing or wrong token is answered `401` before any handler runs, and
++`POST /rebind` to a non-loopback address is answered `403` unless `SENSORY_ALLOW_REBIND=1`, so a
++network client cannot widen the listener's reach.
++
++Plain HTTP carries that bearer token in the clear. Bind a LAN address only, restrict the port to
++clients you trust in the host firewall, or set `SENSORY_TLS_CERT_FILE` and `SENSORY_TLS_KEY_FILE`.
++The payload logs a warning at startup when it is authenticated over plain HTTP on a non-loopback
++address.
++
++An authenticated steering client also has to say what it is steering. `GET /status` reports
++`worker_id`, `model_id`, `context`, `ambient_revision`, and `uploaded_revision` (the revision the
++inference hook last accepted). `POST /ambient` takes the first three plus `expected_revision` and
++answers `409` when any of them no longer matches, so a write prepared for a replaced worker or a
++superseded revision is refused instead of silently landing on the new one. `ambient_revision`
++advances on every accepted ambient write and on `POST /clear`. On an unauthenticated localhost
++listener these identity fields stay optional, so existing scripts keep working unchanged.
+ 
+ ### 2. Load a Control Vector & Trigger a Pulse
+ 
+@@ -156,18 +208,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
+ 
+ ## HTTP API Reference
+ 
+-All endpoints accept and return JSON (`Content-Type: application/json`) with CORS enabled (`Access-Control-Allow-Origin: *`).
++All endpoints accept and return JSON (`Content-Type: application/json`). On an unauthenticated listener the responses carry `Access-Control-Allow-Origin: *`; an authenticated listener omits it until you set `SENSORY_CORS_ALLOW_ORIGIN`.
+ 
+ | Method & Path | Description |
+ | --- | --- |
+-| `GET /status` | Hook addresses, detected model/contexts, capabilities, config, loaded senses, ambient levels, and active impulses |
++| `GET /status` | Hook addresses, detected model/contexts, capabilities, config, loaded senses, ambient levels, active impulses, plus `worker_id`, `model_id`, `context`, and ambient revisions for steering clients |
+ | `POST /load` | Load a `.gguf` control vector as a named sense |
+ | `POST /load-dir` | Auto-load all `.gguf` control vectors in a folder with recommended `il_start`/`il_end` from JSON/GGUF metadata |
+ | `POST /unload` | Unload a sense and clear any impulses/ambient entries referencing it |
+ | `POST /pulse` | Queue a live ASR sensory impulse |
+ | `POST /ambient` | Set (or clear with `0.0`) a continuous background sense |
+ | `POST /config` | Update global layer bounds, steering mode, gating, keep-warm, or upload throttle |
+-| `POST /rebind` | Rebind the bridge HTTP/SSE listener at runtime (e.g. `{"host":"0.0.0.0"}`) |
++| `POST /rebind` | Rebind the listener at runtime (e.g. `{"host":"127.0.0.1"}`). Non-loopback targets answer `403` unless `SENSORY_ALLOW_REBIND=1` |
+ | `POST /clear` | Clear active impulses (and ambient senses unless `impulses_only: true`) |
+ | `POST /telemetry` | Enable/disable live `l_out` proprioception callback and set `probe_layer` |
+ | `GET /telemetry` | Read latest proprioception sample and rolling 128-token history |
+@@ -227,10 +279,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
+ ```json
+ {
+   "sense": "warm_touch",
+-  "strength": 0.5
++  "strength": 0.5,
++  "worker_id": "2370859-1750000000000000000",
++  "context": "0x55a1c0",
++  "expected_revision": 7
+ }
+ ```
+ - Set `strength` to `0.0` to remove the ambient sense.
++- On an authenticated listener `worker_id`, `context`, and `expected_revision` are required, taken from
++  the last `GET /status`, and must still match; `409` reports the current values. Strength is limited to
++  `±2.0`. On an unauthenticated localhost listener all three stay optional.
+ 
+ #### `POST /config`
+ ```json
 diff --git a/payload/Cargo.toml b/payload/Cargo.toml
 index 4b30d88..4eb3670 100644
 --- a/payload/Cargo.toml
@@ -281,18 +386,19 @@ index 4b30d88..4eb3670 100644
  serde_json = "1.0"
  once_cell = "1.19"
 diff --git a/payload/src/engine.rs b/payload/src/engine.rs
-index 145e4f1..2b67421 100644
+index 145e4f1..8a21f6d 100644
 --- a/payload/src/engine.rs
 +++ b/payload/src/engine.rs
-@@ -153,6 +153,7 @@ pub struct ContextTracker {
+@@ -153,6 +153,8 @@ pub struct ContextTracker {
      pub last_applied_buf: Vec<f32>,
      pub last_cvec_rc: i32,
      pub steps_since_upload: usize,
++    /// Ambient revision that this context last accepted into the inference hook.
 +    pub ambient_upload_revision: Option<u64>,
  }
  
  impl ContextTracker {
-@@ -167,6 +168,7 @@ impl ContextTracker {
+@@ -167,6 +169,7 @@ impl ContextTracker {
              last_applied_buf: Vec::new(),
              last_cvec_rc: 0,
              steps_since_upload: 0,
@@ -300,23 +406,25 @@ index 145e4f1..2b67421 100644
          }
      }
  }
-@@ -233,6 +235,7 @@ pub struct SensoryState {
+@@ -233,6 +236,8 @@ pub struct SensoryState {
      pub latest_cosines: HashMap<String, f32>,
      pub senses: HashMap<String, SenseVector>,
      pub ambient: HashMap<String, f32>,
++    /// Bumped by every accepted ambient write, so a client can send a stale write away.
 +    pub ambient_revision: u64,
      pub active_impulses: Vec<Impulse>,
      pub contexts: HashMap<usize, ContextTracker>,
      pub total_decode_calls: u64,
-@@ -242,6 +245,7 @@ pub struct SensoryState {
+@@ -242,6 +247,8 @@ pub struct SensoryState {
      pub skipped_ctx_calls: u64,
      pub skipped_prefill_calls: u64,
      pub last_ctx_ptr: usize,
++    /// The real (non-draft) context the steering API currently drives, if any.
 +    pub steering_ctx_ptr: usize,
      pub last_cvec_rc: i32,
      pub hooked_targets: Vec<(String, usize)>,
  }
-@@ -262,6 +266,7 @@ impl SensoryState {
+@@ -262,6 +269,7 @@ impl SensoryState {
              latest_cosines: HashMap::new(),
              senses: HashMap::new(),
              ambient: HashMap::new(),
@@ -324,7 +432,7 @@ index 145e4f1..2b67421 100644
              active_impulses: Vec::new(),
              contexts: HashMap::new(),
              total_decode_calls: 0,
-@@ -271,6 +276,7 @@ impl SensoryState {
+@@ -271,6 +279,7 @@ impl SensoryState {
              skipped_ctx_calls: 0,
              skipped_prefill_calls: 0,
              last_ctx_ptr: 0,
@@ -332,7 +440,7 @@ index 145e4f1..2b67421 100644
              last_cvec_rc: 0,
              hooked_targets: Vec::new(),
          }
-@@ -594,10 +600,11 @@ impl SensoryState {
+@@ -594,13 +603,37 @@ impl SensoryState {
          list
      }
  
@@ -345,11 +453,38 @@ index 145e4f1..2b67421 100644
          }
      }
  
-@@ -686,6 +693,10 @@ impl SensoryState {
++    /// Apply one persistent ambient strength and bump the revision when it is accepted.
++    /// Returns false when the sense is not loaded.
++    pub fn set_ambient(&mut self, sense: &str, strength: f32) -> bool {
++        if !self.senses.contains_key(sense) {
++            return false;
++        }
++        if strength.abs() <= 1e-6 {
++            self.ambient.remove(sense);
++        } else {
++            self.ambient.insert(sense.to_string(), strength);
++        }
++        self.ambient_revision += 1;
++        true
++    }
++
++    /// The context the steering API drives, but only once a real model is attached to it.
++    pub fn steering_context(&self) -> Option<usize> {
++        self.contexts
++            .get(&self.steering_ctx_ptr)
++            .filter(|tracker| tracker.model.is_some())
++            .map(|_| self.steering_ctx_ptr)
++    }
++
+     /// Record a live proprioception hidden-state vector from `l_out-{layer}` and project onto
+     /// all loaded senses that have a direction vector at `layer`.
+     pub fn record_probe_hidden(&mut self, ctx_ptr: usize, layer: i32, hidden: &[f32]) -> TelemetrySample {
+@@ -686,6 +719,11 @@ impl SensoryState {
              }
          }
  
-+        if ctx_model.as_ref().map_or(false, |model| model.n_layer > 1) {
++        // The steering API drives the real context only; draft contexts were rejected above.
++        if ctx_model.as_ref().is_some_and(|model| model.n_layer > 1) {
 +            self.steering_ctx_ptr = ctx_ptr;
 +        }
 +
@@ -357,7 +492,7 @@ index 145e4f1..2b67421 100644
              tracker.applied_mode = Some(self.cvec_mode);
              Some(self.cvec_mode)
 diff --git a/payload/src/hooks.rs b/payload/src/hooks.rs
-index a9a0865..2878306 100644
+index a9a0865..efba04e 100644
 --- a/payload/src/hooks.rs
 +++ b/payload/src/hooks.rs
 @@ -126,7 +126,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
@@ -369,11 +504,12 @@ index a9a0865..2878306 100644
          let Ok(mut st) = STATE.lock() else {
              return;
          };
-@@ -145,7 +145,10 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -145,7 +145,11 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
          } else {
              None
          };
 -        (plan, probe_l, log)
++        // Only a decode on the steering context proves that the ambient set reached inference.
 +        let ambient_revision = (st.steering_ctx_ptr == ctx as usize
 +            && !(st.decode_only && batch_meta.n_tokens > 1))
 +            .then_some(st.ambient_revision);
@@ -381,7 +517,7 @@ index a9a0865..2878306 100644
      };
  
      PROBE_LAYER.store(probe_layer_val, Ordering::Relaxed);
-@@ -192,7 +195,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -192,7 +196,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
              }
              let rc = (api.set_cvec)(ctx, std::ptr::null(), 0, n_embd, -1, -1);
              if let Ok(mut st) = STATE.lock() {
@@ -390,7 +526,7 @@ index a9a0865..2878306 100644
              }
              println!("[SensoryBridge] Cleared active control vector (rc={})", rc);
          }
-@@ -215,7 +218,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -215,7 +219,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
              );
              if let Ok(mut st) = STATE.lock() {
                  let first_upload = st.total_cvec_uploads == 1;
@@ -400,7 +536,7 @@ index a9a0865..2878306 100644
                      println!(
                          "[SensoryBridge] Applied live cvec layers {}..={} (n_embd={}, len={}, rc={})",
 diff --git a/payload/src/server.rs b/payload/src/server.rs
-index 8aae1d1..2b5bb28 100644
+index 8aae1d1..33a3eed 100644
 --- a/payload/src/server.rs
 +++ b/payload/src/server.rs
 @@ -6,7 +6,7 @@ use std::io::Read;
@@ -412,334 +548,831 @@ index 8aae1d1..2b5bb28 100644
  
  static SSE_CLIENTS: Lazy<Mutex<Vec<mpsc::SyncSender<String>>>> =
      Lazy::new(|| Mutex::new(Vec::new()));
-@@ -172,6 +172,13 @@ pub fn bind_http_server(host: IpAddr, base_port: u16) -> Result<(Server, SocketA
+@@ -71,6 +71,13 @@ struct PulseReq {
+ struct AmbientReq {
+     sense: String,
+     strength: f32,
++    /// Identity fields a network client adds so a stale write can be refused.
++    #[serde(default)]
++    worker_id: Option<String>,
++    #[serde(default)]
++    context: Option<String>,
++    #[serde(default)]
++    expected_revision: Option<u64>,
  }
  
- pub fn run_http_server(my_pid: u32) {
-+    if std::env::var_os("SENSORY_LAN_TOKEN_FILE").is_some() {
-+        if let Err(error) = run_lan_server(my_pid) {
-+            eprintln!("[SensoryBridge PID={my_pid}] LAN listener unavailable: {error}");
-+        }
-+        return;
-+    }
-+
-     let base_port: u16 = std::env::var("SENSORY_PORT")
-         .ok()
-         .and_then(|s| s.parse::<u16>().ok())
-@@ -191,6 +198,12 @@ pub fn run_http_server(my_pid: u32) {
-         _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
-     };
- 
-+    if !initial_host.is_loopback() {
-+        eprintln!(
-+            "[SensoryBridge PID={my_pid}] Non-loopback bindings require SENSORY_LAN_TOKEN_FILE"
-+        );
-+        return;
-+    }
-     let (mut server, mut bound_addr) = match bind_http_server(initial_host, base_port) {
-         Ok(pair) => pair,
-         Err(e) => {
-@@ -227,8 +240,11 @@ pub fn run_http_server(my_pid: u32) {
-                         .unwrap(),
-                     )
-                     .with_header(
--                        Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..])
--                            .unwrap(),
-+                        Header::from_bytes(
-+                            &b"Access-Control-Allow-Headers"[..],
-+                            &b"Content-Type"[..],
-+                        )
-+                        .unwrap(),
-                     );
-                 let _ = req.respond(resp);
-                 continue;
-@@ -273,7 +289,7 @@ pub fn run_http_server(my_pid: u32) {
-                 let _ = req.as_reader().read_to_string(&mut body);
-                 let (status_code, reply, pending) = match serde_json::from_str::<RebindReq>(&body) {
-                     Ok(cfg) => match parse_bind_host(&cfg.host) {
--                        Ok(new_ip) => {
-+                        Ok(new_ip) if new_ip.is_loopback() => {
-                             let new_port = cfg.port.filter(|&p| p > 0).unwrap_or(port);
-                             let same = new_ip == bound_addr.ip() && new_port == port;
-                             let new_addr = SocketAddr::new(new_ip, new_port);
-@@ -291,6 +307,11 @@ pub fn run_http_server(my_pid: u32) {
-                                 if same { None } else { Some((new_ip, new_port)) },
-                             )
-                         }
-+                        Ok(_) => (
-+                            403,
-+                            serde_json::json!({"ok": false, "error": "Use the authenticated LAN listener"}).to_string(),
-+                            None,
-+                        ),
-                         Err(err) => (
-                             400,
-                             serde_json::json!({"ok": false, "error": err}).to_string(),
-@@ -385,6 +406,214 @@ pub fn run_http_server(my_pid: u32) {
-     }
+ #[derive(Deserialize)]
+@@ -114,6 +121,152 @@ fn default_decay() -> f32 {
+     0.90
  }
  
-+#[derive(Deserialize)]
-+#[serde(deny_unknown_fields)]
-+struct LanAmbientRequest {
-+    sense: String,
-+    strength: f32,
-+    worker_id: String,
-+    context: String,
-+    expected_revision: u64,
-+}
++/// Shortest bearer token the listener accepts.
++const MIN_TOKEN_LEN: usize = 32;
++/// Largest ambient magnitude an authenticated network client may request.
++const MAX_AMBIENT_STRENGTH: f32 = 2.0;
 +
-+fn private_bind_ip(ip: IpAddr) -> bool {
-+    match ip {
-+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
-+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
-+    }
-+}
-+
-+fn run_lan_server(pid: u32) -> Result<(), String> {
-+    fn required(name: &str) -> Result<String, String> {
-+        std::env::var(name)
-+            .ok()
-+            .filter(|value| !value.is_empty())
-+            .ok_or_else(|| format!("{name} is required"))
-+    }
-+    fn file(name: &str) -> Result<Vec<u8>, String> {
-+        std::fs::read(required(name)?).map_err(|_| format!("Could not read {name}"))
-+    }
-+
-+    let host = parse_bind_host(&required("SENSORY_HOST")?)?;
-+    if !private_bind_ip(host) {
-+        return Err("SENSORY_HOST must be a specific private or loopback IP".into());
-+    }
-+    let port = required("SENSORY_PORT")?
-+        .parse::<u16>()
++fn env_text(name: &str) -> Option<String> {
++    std::env::var(name)
 +        .ok()
-+        .filter(|port| *port > 0)
-+        .ok_or("SENSORY_PORT must be a fixed nonzero port")?;
-+    let model = required("SENSORY_LAN_MODEL")?;
-+    let token =
-+        String::from_utf8(file("SENSORY_LAN_TOKEN_FILE")?).map_err(|_| "Invalid token file")?;
-+    let token = token.trim();
-+    if token.len() < 32 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-+        return Err(
-+            "The LAN token must have at least 32 printable non-space ASCII characters".into(),
-+        );
-+    }
-+    let address = SocketAddr::new(host, port);
-+    let server = Server::https(
-+        address,
-+        SslConfig {
-+            certificate: file("SENSORY_LAN_CERT_FILE")?,
-+            private_key: file("SENSORY_LAN_KEY_FILE")?,
-+        },
-+    )
-+    .map_err(|error| format!("Could not bind {address}: {error}"))?;
-+    let started = std::time::SystemTime::now()
-+        .duration_since(std::time::UNIX_EPOCH)
-+        .map_err(|_| "Could not establish a worker identity")?
-+        .as_nanos();
-+    let worker = format!("{pid}-{started}");
-+    let authorization = format!("Bearer {token}");
-+    println!("[SensoryBridge PID={pid}] Authenticated HTTPS listening at https://{address}");
++        .map(|value| value.trim().to_string())
++        .filter(|value| !value.is_empty())
++}
 +
-+    for mut request in server.incoming_requests() {
-+        let route = lan_route(
-+            request.method(),
-+            request.url(),
-+            request.headers(),
-+            authorization.as_bytes(),
-+        );
-+        let (status, body) = match route {
-+            Ok(LanRoute::Status) => lan_status(&worker, &model),
-+            Ok(LanRoute::Ambient) => {
-+                let mut data = Vec::new();
-+                match request.as_reader().take(4097).read_to_end(&mut data) {
-+                    Ok(_) if data.len() > 4096 => lan_error(413, "Request body too large"),
-+                    Ok(_) => match serde_json::from_slice::<LanAmbientRequest>(&data) {
-+                        Ok(change) => lan_ambient(&worker, change),
-+                        Err(_) => lan_error(400, "Invalid ambient request"),
-+                    },
-+                    Err(_) => lan_error(400, "Could not read request body"),
-+                }
-+            }
-+            Err(code) => lan_error(code, "Request refused"),
-+        };
-+        let response = Response::from_string(body.to_string())
-+            .with_status_code(StatusCode(status))
-+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-+            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-+        let _ = request.respond(response);
++fn env_flag(name: &str) -> bool {
++    env_text(name)
++        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
++        .unwrap_or(false)
++}
++
++fn validate_token(token: &str) -> Result<(), String> {
++    if token.len() < MIN_TOKEN_LEN {
++        return Err(format!(
++            "The API token needs at least {MIN_TOKEN_LEN} characters"
++        ));
++    }
++    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
++        return Err("The API token may only contain printable non-space ASCII".into());
 +    }
 +    Ok(())
 +}
 +
-+#[derive(Debug, PartialEq)]
-+enum LanRoute {
-+    Status,
-+    Ambient,
++/// Compare two secrets without leaking their contents through timing or errors.
++fn secrets_equal(actual: &[u8], expected: &[u8]) -> bool {
++    if actual.len() != expected.len() {
++        return false;
++    }
++    actual
++        .iter()
++        .zip(expected)
++        .fold(0u8, |differing, (a, b)| differing | (a ^ b))
++        == 0
 +}
 +
-+fn lan_route(
-+    method: &Method,
-+    path: &str,
-+    headers: &[Header],
-+    authorization: &[u8],
-+) -> Result<LanRoute, u16> {
-+    let valid = headers.iter().any(|header| {
-+        if !header.field.equiv("Authorization") || header.value.len() != authorization.len() {
-+            return false;
++fn authorized(headers: &[Header], token: &str) -> bool {
++    let expected = format!("Bearer {token}");
++    headers.iter().any(|header| {
++        header.field.equiv("Authorization")
++            && secrets_equal(header.value.as_bytes(), expected.as_bytes())
++    })
++}
++
++/// `/rebind` may only move the listener off loopback when the operator opts in.
++fn rebind_denied(target: IpAddr, allow_rebind: bool) -> bool {
++    !target.is_loopback() && !allow_rebind
++}
++
++/// The listener's security posture, resolved once at startup so a request cannot change it.
++#[derive(Clone)]
++struct ApiConfig {
++    /// When set, every non-preflight request must present this bearer token.
++    token: Option<String>,
++    allow_rebind: bool,
++    /// `Access-Control-Allow-Origin` value; `None` leaves cross-origin browser reads blocked.
++    cors_origin: Option<String>,
++    /// The llama-swap model ID this worker serves, reported to steering clients.
++    model_id: Option<String>,
++    tls: Option<(String, String)>,
++}
++
++impl ApiConfig {
++    fn from_env(bound: IpAddr) -> Result<Self, String> {
++        let inline = env_text("SENSORY_API_TOKEN");
++        let from_file = match env_text("SENSORY_API_TOKEN_FILE") {
++            Some(path) => Some(
++                String::from_utf8(std::fs::read(&path).map_err(|_| format!("Could not read {path}"))?)
++                    .map_err(|_| format!("{path} is not valid UTF-8"))?
++                    .trim()
++                    .to_string(),
++            ),
++            None => None,
++        };
++        if inline.is_some() && from_file.is_some() {
++            return Err("Set only one of SENSORY_API_TOKEN or SENSORY_API_TOKEN_FILE".into());
 +        }
-+        header
-+            .value
-+            .as_bytes()
-+            .iter()
-+            .zip(authorization)
-+            .fold(0, |delta, (actual, expected)| delta | (actual ^ expected))
-+            == 0
-+    });
-+    if !valid {
-+        return Err(401);
++        let token = inline.or(from_file);
++        if let Some(token) = &token {
++            validate_token(token)?;
++        } else if !bound.is_loopback() {
++            return Err(format!(
++                "Binding to {bound} requires SENSORY_API_TOKEN or SENSORY_API_TOKEN_FILE"
++            ));
++        }
++
++        let cert = env_text("SENSORY_TLS_CERT_FILE");
++        let key = env_text("SENSORY_TLS_KEY_FILE");
++        let tls = match (&cert, &key) {
++            (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
++            (None, None) => None,
++            _ => return Err("SENSORY_TLS_CERT_FILE and SENSORY_TLS_KEY_FILE must be set together".into()),
++        };
++
++        let cors_origin = env_text("SENSORY_CORS_ALLOW_ORIGIN")
++            // Unauthenticated localhost listeners keep the permissive default they always had.
++            .or_else(|| token.is_none().then(|| "*".to_string()));
++
++        Ok(Self {
++            token,
++            allow_rebind: env_flag("SENSORY_ALLOW_REBIND"),
++            cors_origin,
++            model_id: env_text("SENSORY_API_MODEL"),
++            tls,
++        })
 +    }
-+    match (method, path) {
-+        (Method::Get, "/status") => Ok(LanRoute::Status),
-+        (Method::Post, "/ambient") => {
-+            if headers.iter().any(|header| {
-+                header.field.equiv("Content-Type")
-+                    && header.value.as_str().split(';').next() == Some("application/json")
-+            }) {
-+                Ok(LanRoute::Ambient)
-+            } else {
-+                Err(415)
++
++    fn ssl_config(&self) -> Result<Option<SslConfig>, String> {
++        let Some((cert, key)) = &self.tls else {
++            return Ok(None);
++        };
++        Ok(Some(SslConfig {
++            certificate: std::fs::read(cert).map_err(|_| format!("Could not read {cert}"))?,
++            private_key: std::fs::read(key).map_err(|_| format!("Could not read {key}"))?,
++        }))
++    }
++}
++
++fn header_or_warn(field: &str, value: &str) -> Option<Header> {
++    match Header::from_bytes(field, value) {
++        Ok(header) => Some(header),
++        Err(_) => {
++            eprintln!("[SensoryBridge] Ignoring invalid {field}: '{value}'");
++            None
++        }
++    }
++}
++
++/// Attach the configured CORS header to an otherwise complete response.
++fn with_cors<R: Read>(response: Response<R>, cors: &Option<Header>) -> Response<R> {
++    match cors {
++        Some(header) => response.with_header(header.clone()),
++        None => response,
++    }
++}
++
++fn json_error(error: &str) -> String {
++    serde_json::json!({"ok": false, "error": error}).to_string()
++}
++
+ struct SseReader {
+     rx: mpsc::Receiver<String>,
+     buf: Vec<u8>,
+@@ -152,12 +305,20 @@ pub fn parse_bind_host(raw: &str) -> Result<IpAddr, String> {
+         .map_err(|_| format!("Invalid bind host IP: '{}'", raw))
+ }
+ 
+-pub fn bind_http_server(host: IpAddr, base_port: u16) -> Result<(Server, SocketAddr), String> {
++pub fn bind_http_server(
++    host: IpAddr,
++    base_port: u16,
++    ssl: &Option<SslConfig>,
++) -> Result<(Server, SocketAddr), String> {
+     let mut last_err = String::new();
+     for offset in 0..16u16 {
+         let port = base_port.saturating_add(offset);
+         let addr = SocketAddr::new(host, port);
+-        match Server::http(addr) {
++        let attempt = match ssl {
++            Some(config) => Server::https(addr, config.clone()),
++            None => Server::http(addr),
++        };
++        match attempt {
+             Ok(server) => return Ok((server, addr)),
+             Err(e) => last_err = e.to_string(),
+         }
+@@ -191,21 +352,83 @@ pub fn run_http_server(my_pid: u32) {
+         _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+     };
+ 
+-    let (mut server, mut bound_addr) = match bind_http_server(initial_host, base_port) {
++    let (config, bound) = match ApiConfig::from_env(initial_host) {
++        Ok(config) => (config, initial_host),
++        // A LAN bind without a usable token falls back to loopback so localhost steering keeps
++        // working, rather than exposing an unauthenticated listener or killing the worker.
++        Err(error) if !initial_host.is_loopback() => {
++            eprintln!(
++                "[SensoryBridge PID={my_pid}] {error}. Binding 127.0.0.1 instead so localhost \
++                 steering keeps working."
++            );
++            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
++            match ApiConfig::from_env(loopback) {
++                Ok(config) => (config, loopback),
++                Err(error) => {
++                    eprintln!("[SensoryBridge PID={my_pid}] FATAL: {error}");
++                    return;
++                }
 +            }
 +        }
-+        _ => Err(404),
-+    }
-+}
-+
-+fn lan_error(code: u16, error: &str) -> (u16, serde_json::Value) {
-+    (code, serde_json::json!({"ok": false, "error": error}))
-+}
-+
-+fn lan_status(worker: &str, model: &str) -> (u16, serde_json::Value) {
-+    let Ok(state) = STATE.lock() else {
-+        return lan_error(500, "Could not read steering state");
++        Err(error) => {
++            eprintln!("[SensoryBridge PID={my_pid}] FATAL: {error}");
++            return;
++        }
 +    };
-+    let context = state
-+        .contexts
-+        .get(&state.steering_ctx_ptr)
-+        .filter(|tracker| tracker.model.is_some());
++    let ssl = match config.ssl_config() {
++        Ok(ssl) => ssl,
++        // Serving plaintext when the operator asked for TLS would leak the token, so stop instead.
++        Err(error) => {
++            eprintln!("[SensoryBridge PID={my_pid}] FATAL: {error}");
++            return;
++        }
++    };
++    let scheme = if ssl.is_some() { "https" } else { "http" };
++    let authenticated = config.token.is_some();
++
++    let (mut server, mut bound_addr) = match bind_http_server(bound, base_port, &ssl) {
+         Ok(pair) => pair,
+         Err(e) => {
+-            eprintln!("[SensoryBridge PID={}] FATAL: {}", my_pid, e);
++            eprintln!("[SensoryBridge PID={my_pid}] FATAL: {e}");
+             return;
+         }
+     };
+ 
++    let started = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|elapsed| elapsed.as_nanos())
++        .unwrap_or_default();
++    let worker_id = format!("{my_pid}-{started}");
++
+     println!(
+-        "[SensoryBridge PID={}] HTTP REST API + SSE live at http://{}",
+-        my_pid, bound_addr
++        "[SensoryBridge PID={my_pid}] {} REST API + SSE live at {scheme}://{} (worker {worker_id})",
++        if authenticated { "Authenticated" } else { "HTTP" },
++        bound_addr
+     );
++    if authenticated && scheme == "http" && !bound_addr.ip().is_loopback() {
++        eprintln!(
++            "[SensoryBridge PID={my_pid}] WARNING: the bearer token travels unencrypted over \
++             http://{bound_addr}. Restrict this port to trusted clients in the host firewall, or set \
++             SENSORY_TLS_CERT_FILE and SENSORY_TLS_KEY_FILE."
++        );
++    }
+ 
+     let json_header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+-    let cors_header = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
++    let cors_header = config
++        .cors_origin
++        .as_deref()
++        .and_then(|origin| header_or_warn("Access-Control-Allow-Origin", origin));
++    let cors_methods =
++        Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap();
++    let cors_allow_headers = Header::from_bytes(
++        "Access-Control-Allow-Headers",
++        if authenticated {
++            "Content-Type, Authorization"
++        } else {
++            "Content-Type"
++        },
++    )
++    .unwrap();
+ 
+     loop {
+         let mut rebind_target: Option<(IpAddr, u16)> = None;
+@@ -217,23 +440,31 @@ pub fn run_http_server(my_pid: u32) {
+             let method = req.method().clone();
+ 
+             if method == Method::Options {
+-                let resp = Response::empty(StatusCode(204))
+-                    .with_header(cors_header.clone())
+-                    .with_header(
+-                        Header::from_bytes(
+-                            &b"Access-Control-Allow-Methods"[..],
+-                            &b"GET, POST, OPTIONS"[..],
+-                        )
+-                        .unwrap(),
+-                    )
+-                    .with_header(
+-                        Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..])
+-                            .unwrap(),
+-                    );
+-                let _ = req.respond(resp);
++                let response = with_cors(
++                    Response::empty(StatusCode(204))
++                        .with_header(cors_methods.clone())
++                        .with_header(cors_allow_headers.clone()),
++                    &cors_header,
++                );
++                let _ = req.respond(response);
+                 continue;
+             }
+ 
++            // A browser preflight carries no credentials, so it is answered above.
++            if let Some(token) = &config.token {
++                if !authorized(req.headers(), token) {
++                    let response = with_cors(
++                        Response::from_string(json_error("authentication required"))
++                            .with_status_code(StatusCode(401))
++                            .with_header(json_header.clone())
++                            .with_header(Header::from_bytes("WWW-Authenticate", "Bearer").unwrap()),
++                        &cors_header,
++                    );
++                    let _ = req.respond(response);
++                    continue;
++                }
++            }
++
+             if method == Method::Get && url == "/telemetry/stream" {
+                 let (tx, rx) = mpsc::sync_channel::<String>(64);
+                 let _ = tx.try_send(": connected\n\n".to_string());
+@@ -244,25 +475,21 @@ pub fn run_http_server(my_pid: u32) {
+                     st.telemetry_enabled = true;
+                     PROBE_LAYER.store(st.effective_probe_layer(), Ordering::Relaxed);
+                 }
+-                let cors_clone = cors_header.clone();
++                let cors = cors_header.clone();
+                 std::thread::spawn(move || {
+                     let reader = SseReader {
+                         rx,
+                         buf: Vec::new(),
+                         pos: 0,
+                     };
+-                    let resp = Response::new(
+-                        StatusCode(200),
+-                        vec![
+-                            Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..])
+-                                .unwrap(),
+-                            Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
+-                            cors_clone,
+-                        ],
+-                        reader,
+-                        None,
+-                        None,
+-                    );
++                    let mut headers = vec![
++                        Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap(),
++                        Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
++                    ];
++                    if let Some(header) = cors {
++                        headers.push(header);
++                    }
++                    let resp = Response::new(StatusCode(200), headers, reader, None, None);
+                     let _ = req.respond(resp);
+                 });
+                 continue;
+@@ -273,6 +500,13 @@ pub fn run_http_server(my_pid: u32) {
+                 let _ = req.as_reader().read_to_string(&mut body);
+                 let (status_code, reply, pending) = match serde_json::from_str::<RebindReq>(&body) {
+                     Ok(cfg) => match parse_bind_host(&cfg.host) {
++                        Ok(new_ip) if rebind_denied(new_ip, config.allow_rebind) => (
++                            403,
++                            json_error(
++                                "remote rebinding is disabled; bind with SENSORY_HOST or set SENSORY_ALLOW_REBIND=1",
++                            ),
++                            None,
++                        ),
+                         Ok(new_ip) => {
+                             let new_port = cfg.port.filter(|&p| p > 0).unwrap_or(port);
+                             let same = new_ip == bound_addr.ip() && new_port == port;
+@@ -303,12 +537,12 @@ pub fn run_http_server(my_pid: u32) {
+                         None,
+                     ),
+                 };
+-                let _ = req.respond(
++                let _ = req.respond(with_cors(
+                     Response::from_string(reply)
+                         .with_status_code(StatusCode(status_code))
+-                        .with_header(json_header.clone())
+-                        .with_header(cors_header.clone()),
+-                );
++                        .with_header(json_header.clone()),
++                    &cors_header,
++                ));
+                 if let Some(target) = pending {
+                     rebind_target = Some(target);
+                     break;
+@@ -321,15 +555,23 @@ pub fn run_http_server(my_pid: u32) {
+                 let _ = req.as_reader().read_to_string(&mut body);
+             }
+ 
+-            let (status_code, reply) =
+-                handle_api_request(&method, &url, &body, my_pid, &bound_host_str, port);
++            let (status_code, reply) = handle_api_request(
++                &method,
++                &url,
++                &body,
++                my_pid,
++                &bound_host_str,
++                port,
++                &config,
++                &worker_id,
++            );
+ 
+-            let _ = req.respond(
++            let _ = req.respond(with_cors(
+                 Response::from_string(reply)
+                     .with_status_code(StatusCode(status_code))
+-                    .with_header(json_header.clone())
+-                    .with_header(cors_header.clone()),
+-            );
++                    .with_header(json_header.clone()),
++                &cors_header,
++            ));
+         }
+ 
+         if let Some((new_ip, new_port)) = rebind_target {
+@@ -337,7 +579,7 @@ pub fn run_http_server(my_pid: u32) {
+             drop(server);
+             let mut rebound = Err(String::new());
+             for attempt in 0..10 {
+-                match bind_http_server(new_ip, new_port) {
++                match bind_http_server(new_ip, new_port, &ssl) {
+                     Ok(pair) => {
+                         rebound = Ok(pair);
+                         break;
+@@ -355,8 +597,8 @@ pub fn run_http_server(my_pid: u32) {
+                     server = new_srv;
+                     bound_addr = new_addr;
+                     println!(
+-                        "[SensoryBridge PID={}] Rebound HTTP REST API + SSE to http://{}",
+-                        my_pid, bound_addr
++                        "[SensoryBridge PID={my_pid}] Rebound REST API + SSE to {scheme}://{}",
++                        bound_addr
+                     );
+                 }
+                 Err(e) => {
+@@ -364,7 +606,7 @@ pub fn run_http_server(my_pid: u32) {
+                         "[SensoryBridge PID={}] Rebind to {}:{} failed ({}); restoring http://{}",
+                         my_pid, new_ip, new_port, e, bound_addr
+                     );
+-                    match bind_http_server(bound_addr.ip(), bound_addr.port()) {
++                    match bind_http_server(bound_addr.ip(), bound_addr.port(), &ssl) {
+                         Ok((old_srv, old_addr)) => {
+                             server = old_srv;
+                             bound_addr = old_addr;
+@@ -392,6 +634,8 @@ fn handle_api_request(
+     my_pid: u32,
+     bound_host_str: &str,
+     port: u16,
++    config: &ApiConfig,
++    worker_id: &str,
+ ) -> (u16, String) {
+     match (method, url) {
+         (Method::Get, "/status") => match STATE.lock() {
+@@ -442,7 +686,25 @@ fn handle_api_request(
+                         "update_interval": st.update_interval,
+                         "model": st.primary_model_info(),
+                         "contexts": st.context_summaries(),
+-                        "loaded_senses": st.senses.keys().collect::<Vec<_>>(),
++                        // Identity that networked steering clients must echo back on every write.
++                        "worker_id": worker_id,
++                        "model_id": config.model_id,
++                        "context": st.steering_context().map(|ptr| format!("0x{ptr:x}")),
++                        "ambient_revision": st.ambient_revision,
++                        "uploaded_revision": st
++                            .steering_context()
++                            .and_then(|ptr| st.contexts.get(&ptr))
++                            .and_then(|tracker| tracker.ambient_upload_revision),
++                        "loaded_senses": st
++                            .sense_summaries()
++                            .iter()
++                            .map(|sense| serde_json::json!({
++                                "name": sense.name,
++                                "il_start": sense.recommended_il_start,
++                                "il_end": sense.recommended_il_end,
++                            }))
++                            .collect::<Vec<_>>(),
++                        "loaded_sense_names": st.senses.keys().collect::<Vec<_>>(),
+                         "sense_details": st.sense_summaries(),
+                         "ambient": st.ambient,
+                         "active_impulses": st.active_impulses,
+@@ -660,51 +922,10 @@ fn handle_api_request(
+             ),
+         },
+         (Method::Post, "/ambient") => match serde_json::from_str::<AmbientReq>(body) {
+-            Ok(a) => {
+-                if !a.strength.is_finite() {
+-                    (
+-                        400,
+-                        serde_json::json!({"ok": false, "error": "strength must be finite"})
+-                            .to_string(),
+-                    )
+-                } else {
+-                    match STATE.lock() {
+-                        Ok(mut st) => {
+-                            if !st.senses.contains_key(&a.sense) {
+-                                (
+-                                    404,
+-                                    serde_json::json!({
+-                                        "ok": false,
+-                                        "error": format!("Sense '{}' not loaded", a.sense)
+-                                    })
+-                                    .to_string(),
+-                                )
+-                            } else {
+-                                if a.strength.abs() <= 1e-6 {
+-                                    st.ambient.remove(&a.sense);
+-                                } else {
+-                                    st.ambient.insert(a.sense.clone(), a.strength);
+-                                }
+-                                (
+-                                    200,
+-                                    serde_json::json!({"ok": true, "ambient": st.ambient})
+-                                        .to_string(),
+-                                )
+-                            }
+-                        }
+-                        Err(_) => (
+-                            500,
+-                            serde_json::json!({"ok": false, "error": "state lock poisoned"})
+-                                .to_string(),
+-                        ),
+-                    }
+-                }
+-            }
+-            Err(e) => (
+-                400,
+-                serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+-            ),
++            Ok(request) => ambient_update(&request, config, worker_id),
++            Err(e) => (400, json_error(&e.to_string())),
+         },
++
+         (Method::Post, "/config") => match serde_json::from_str::<ConfigReq>(body) {
+             Ok(cfg) => match STATE.lock() {
+                 Ok(mut st) => {
+@@ -758,6 +979,7 @@ fn handle_api_request(
+                     st.active_impulses.clear();
+                     if !opts.impulses_only {
+                         st.ambient.clear();
++                        st.ambient_revision += 1;
+                     }
+                     if opts.hard {
+                         st.hard_clear_requested = true;
+@@ -784,6 +1006,60 @@ fn handle_api_request(
+     }
+ }
+ 
++/// Apply one ambient change. A networked client must name the worker, context, and ambient
++/// revision it last observed, so a write built on a replaced worker is refused instead of
++/// silently landing on the new one.
++fn ambient_update(request: &AmbientReq, config: &ApiConfig, worker_id: &str) -> (u16, String) {
++    if !request.strength.is_finite() {
++        return (400, json_error("strength must be finite"));
++    }
++    if config.token.is_some()
++        && !(-MAX_AMBIENT_STRENGTH..=MAX_AMBIENT_STRENGTH).contains(&request.strength)
++    {
++        return (
++            400,
++            json_error(
++                &format!("strength must be between -{MAX_AMBIENT_STRENGTH} and {MAX_AMBIENT_STRENGTH}"),
++            ),
++        );
++    }
++    let Ok(mut state) = STATE.lock() else {
++        return (500, json_error("state lock poisoned"));
++    };
++    let context = state.steering_context().map(|ptr| format!("0x{ptr:x}"));
++    if config.token.is_some()
++        && (request.worker_id.as_deref() != Some(worker_id)
++            || request.context != context
++            || request.expected_revision != Some(state.ambient_revision))
++    {
++        return (
++            409,
++            serde_json::json!({
++                "ok": false,
++                "error": "the worker or ambient configuration changed",
++                "worker_id": worker_id,
++                "context": context,
++                "ambient_revision": state.ambient_revision,
++            })
++            .to_string(),
++        );
++    }
++    if !state.set_ambient(&request.sense, request.strength) {
++        return (404, json_error(&format!("Sense '{}' not loaded", request.sense)));
++    }
 +    (
 +        200,
 +        serde_json::json!({
 +            "ok": true,
-+            "worker_id": worker,
-+            "model_id": model,
-+            "context": context.map(|_| format!("0x{:x}", state.steering_ctx_ptr)),
-+            "loaded_senses": state.sense_summaries().iter().map(|sense| serde_json::json!({
-+                "name": sense.name,
-+                "il_start": sense.recommended_il_start,
-+                "il_end": sense.recommended_il_end,
-+            })).collect::<Vec<_>>(),
++            "worker_id": worker_id,
++            "context": context,
 +            "ambient": state.ambient,
 +            "ambient_revision": state.ambient_revision,
-+            "uploaded_revision": context.and_then(|tracker| tracker.ambient_upload_revision),
-+            "last_cvec_rc": context.map(|tracker| tracker.last_cvec_rc),
-+            "decode_only": state.decode_only,
-+            "decode_calls": state.total_decode_calls,
-+            "skipped_prefill_calls": state.skipped_prefill_calls,
-+        }),
++        })
++        .to_string(),
 +    )
 +}
 +
-+fn lan_ambient(worker: &str, change: LanAmbientRequest) -> (u16, serde_json::Value) {
-+    if !change.strength.is_finite() || change.strength.abs() > 2.0 {
-+        return lan_error(400, "Strength must be between -2 and 2");
-+    }
-+    let Ok(mut state) = STATE.lock() else {
-+        return lan_error(500, "Could not lock steering state");
-+    };
-+    if change.worker_id != worker
-+        || change.context != format!("0x{:x}", state.steering_ctx_ptr)
-+        || state
-+            .contexts
-+            .get(&state.steering_ctx_ptr)
-+            .and_then(|context| context.model.as_ref())
-+            .is_none()
-+        || change.expected_revision != state.ambient_revision
-+    {
-+        return lan_error(409, "The worker or ambient configuration changed");
-+    }
-+    if !state.senses.contains_key(&change.sense) {
-+        return lan_error(404, "Sense is not loaded");
-+    }
-+    if change.strength == 0.0 {
-+        state.ambient.remove(&change.sense);
-+    } else {
-+        state.ambient.insert(change.sense, change.strength);
-+    }
-+    state.ambient_revision += 1;
-+    (
-+        200,
-+        serde_json::json!({
-+            "ok": true, "worker_id": worker, "context": change.context,
-+            "ambient_revision": state.ambient_revision,
-+        }),
-+    )
-+}
-+
- fn handle_api_request(
-     method: &Method,
-     url: &str,
-@@ -790,7 +1019,10 @@ mod tests {
- 
-     #[test]
-     fn parses_bind_host_variants() {
--        assert_eq!(parse_bind_host("").unwrap(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-+        assert_eq!(
-+            parse_bind_host("").unwrap(),
-+            IpAddr::V4(Ipv4Addr::LOCALHOST)
-+        );
-         assert_eq!(
-             parse_bind_host("localhost").unwrap(),
-             IpAddr::V4(Ipv4Addr::LOCALHOST)
-@@ -810,6 +1042,43 @@ mod tests {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -810,6 +1086,219 @@ mod tests {
          assert!(parse_bind_host("not-an-ip").is_err());
      }
  
-+    #[test]
-+    fn studio_lan_route_requires_authentication_and_only_allows_ambient_and_status() {
-+        let token = b"Bearer test";
-+        let auth = Header::from_bytes("Authorization", token).unwrap();
-+        let json = Header::from_bytes("Content-Type", "application/json").unwrap();
-+        assert_eq!(lan_route(&Method::Get, "/status", &[], token), Err(401));
-+        assert_eq!(
-+            lan_route(&Method::Get, "/status", &[auth.clone()], token),
-+            Ok(LanRoute::Status)
-+        );
-+        assert_eq!(
-+            lan_route(&Method::Post, "/ambient", &[auth.clone()], token),
-+            Err(415)
-+        );
-+        assert_eq!(
-+            lan_route(&Method::Post, "/ambient", &[auth.clone(), json], token),
-+            Ok(LanRoute::Ambient)
-+        );
-+        for path in [
-+            "/load",
-+            "/load-dir",
-+            "/clear",
-+            "/rebind",
-+            "/pulse",
-+            "/config",
-+        ] {
-+            assert_eq!(
-+                lan_route(&Method::Post, path, &[auth.clone()], token),
-+                Err(404)
-+            );
++    fn config(token: Option<&str>) -> ApiConfig {
++        ApiConfig {
++            token: token.map(str::to_string),
++            allow_rebind: false,
++            cors_origin: None,
++            model_id: Some("orthia-31b-sensory".into()),
++            tls: None,
 +        }
-+        assert_eq!(
-+            lan_route(&Method::Get, "/telemetry/stream", &[auth], token),
-+            Err(404)
++    }
++
++    fn ambient(
++        sense: &str,
++        strength: f32,
++        worker: Option<&str>,
++        context: Option<&str>,
++        revision: Option<u64>,
++    ) -> AmbientReq {
++        AmbientReq {
++            sense: sense.into(),
++            strength,
++            worker_id: worker.map(str::to_string),
++            context: context.map(str::to_string),
++            expected_revision: revision,
++        }
++    }
++
++    /// Drive the real listener over a socket: the gate must sit in front of every handler,
++    /// not only inside the routing function.
++    fn http(
++        port: u16,
++        method: &str,
++        path: &str,
++        authorization: Option<&str>,
++        body: Option<&str>,
++    ) -> (u16, String) {
++        use std::io::{Read, Write};
++        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
++        socket
++            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
++            .unwrap();
++        let payload = body.unwrap_or("");
++        let mut request = format!(
++            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
++             Content-Type: application/json\r\nContent-Length: {}\r\n",
++            payload.len()
 +        );
++        if let Some(header) = authorization {
++            request.push_str(&format!("Authorization: {header}\r\n"));
++        }
++        request.push_str("\r\n");
++        request.push_str(payload);
++        socket.write_all(request.as_bytes()).unwrap();
++        socket.flush().unwrap();
++
++        let mut raw = Vec::new();
++        let mut chunk = [0u8; 8192];
++        loop {
++            match socket.read(&mut chunk) {
++                Ok(0) => break,
++                Ok(read) => raw.extend_from_slice(&chunk[..read]),
++                Err(_) => break,
++            }
++        }
++        let text = String::from_utf8_lossy(&raw).into_owned();
++        let status = text
++            .split_whitespace()
++            .nth(1)
++            .unwrap_or("0")
++            .parse::<u16>()
++            .unwrap_or(0);
++        (status, text)
++    }
++
++    #[test]
++    fn the_listener_gates_every_route_before_it_handles_a_request() {
++        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = probe.local_addr().unwrap().port();
++        drop(probe);
++
++        let token = "an-end-to-end-test-token-of-sufficient-length";
++        std::env::set_var("SENSORY_HOST", "127.0.0.1");
++        std::env::set_var("SENSORY_PORT", port.to_string());
++        std::env::set_var("SENSORY_API_TOKEN", token);
++        for name in [
++            "SENSORY_API_TOKEN_FILE",
++            "SENSORY_TLS_CERT_FILE",
++            "SENSORY_TLS_KEY_FILE",
++            "SENSORY_ALLOW_REBIND",
++            "SENSORY_CORS_ALLOW_ORIGIN",
++        ] {
++            std::env::remove_var(name);
++        }
++        std::thread::spawn(|| run_http_server(4242));
++
++        let bearer = format!("Bearer {token}");
++        let accepted = (0..100).any(|_| http(port, "GET", "/status", Some(&bearer), None).0 == 200);
++        assert!(accepted, "the listener never served 127.0.0.1:{port}");
++
++        assert_eq!(http(port, "GET", "/status", None, None).0, 401);
++        assert_eq!(http(port, "GET", "/status", Some("Bearer wrong-token"), None).0, 401);
++        assert_eq!(http(port, "POST", "/ambient", None, Some("{}")).0, 401);
++        assert_eq!(http(port, "GET", "/telemetry/stream", None, None).0, 401);
++        assert_eq!(http(port, "OPTIONS", "/status", None, None).0, 204);
++
++        let reported = http(port, "GET", "/status", Some(&bearer), None).1;
++        assert!(reported.contains("\"worker_id\""), "{reported}");
++        assert!(reported.contains("\"ambient_revision\""), "{reported}");
++
++        // Only rebinding off loopback is refused; the rest of the API stays reachable when
++        // authenticated, which is what an existing localhost client expects.
++        let rebind = http(
++            port,
++            "POST",
++            "/rebind",
++            Some(&bearer),
++            Some("{\"host\":\"0.0.0.0\"}"),
++        );
++        assert_eq!(rebind.0, 403, "{rebind:?}");
++        assert!(rebind.1.contains("SENSORY_ALLOW_REBIND"), "{rebind:?}");
++        let loopback_rebind = http(
++            port,
++            "POST",
++            "/rebind",
++            Some(&bearer),
++            Some("{\"host\":\"127.0.0.1\"}"),
++        );
++        assert_eq!(loopback_rebind.0, 200, "{loopback_rebind:?}");
++        assert!(http(port, "POST", "/load", Some(&bearer), Some("{}")).0 != 401);
++        assert_eq!(http(port, "GET", "/nope", Some(&bearer), None).0, 404);
++    }
++
++    #[test]
++    fn bearer_authentication_accepts_only_the_exact_token() {
++        let headers = [Header::from_bytes("Authorization", "Bearer right-token").unwrap()];
++        assert!(authorized(&headers, "right-token"));
++        assert!(!authorized(&headers, "wrong-token"));
++        assert!(!authorized(&[], "right-token"));
++        let basic = [Header::from_bytes("Authorization", "Basic right-token").unwrap()];
++        assert!(!authorized(&basic, "right-token"));
++    }
++
++    #[test]
++    fn weak_api_tokens_are_refused_at_startup() {
++        assert!(validate_token(&"a".repeat(31)).is_err());
++        assert!(validate_token(&"a".repeat(32)).is_ok());
++        assert!(validate_token(&format!("{} ", "a".repeat(31))).is_err());
++    }
++
++    #[test]
++    fn remote_rebinding_never_happens_unless_the_operator_asks_for_it() {
++        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
++        let lan: IpAddr = "192.168.1.50".parse().unwrap();
++        let all_interfaces: IpAddr = "0.0.0.0".parse().unwrap();
++        assert!(!rebind_denied(loopback, false), "localhost rebinding stays available");
++        assert!(rebind_denied(lan, false));
++        assert!(rebind_denied(all_interfaces, false));
++        assert!(!rebind_denied(lan, true));
++    }
++
++    #[test]
++    fn an_authenticated_ambient_write_must_name_the_current_worker_and_revision() {
++        let config = config(Some("a-token-long-enough-for-the-listener-policy"));
++        let stale = ambient("warmth", 0.5, Some("worker-9"), Some("0x10"), Some(7));
++        let (status, body) = ambient_update(&stale, &config, "worker-1");
++        assert_eq!(status, 409, "{body}");
++
++        let anonymous = ambient("warmth", 0.5, None, None, None);
++        assert_eq!(ambient_update(&anonymous, &config, "worker-1").0, 409);
++
++        let too_strong = ambient("warmth", 3.0, Some("worker-1"), None, Some(0));
++        assert_eq!(ambient_update(&too_strong, &config, "worker-1").0, 400);
++
++        // Identity checks pass here, so only the unloaded sense can refuse the write.
++        let unknown_sense = ambient("warmth", 0.5, Some("worker-1"), None, Some(0));
++        let (status, body) = ambient_update(&unknown_sense, &config, "worker-1");
++        assert_eq!(status, 404, "{body}");
++    }
++
++    #[test]
++    fn a_localhost_ambient_write_keeps_its_legacy_shape() {
++        let config = config(None);
++        // Without a token the listener must not start enforcing identity or magnitude rules
++        // that existing localhost clients never send.
++        let legacy = ambient("warmth", 3.0, None, None, None);
++        let (status, body) = ambient_update(&legacy, &config, "worker-1");
++        assert_eq!(status, 404, "only the unloaded sense should refuse: {body}");
++    }
++
++    #[test]
++    fn status_reports_the_identity_and_revision_a_steering_client_must_echo() {
++        let config = config(Some("a-token-long-enough-for-the-listener-policy"));
++        let (status, body) = handle_api_request(
++            &Method::Get,
++            "/status",
++            "",
++            4242,
++            "192.168.1.50",
++            7777,
++            &config,
++            "worker-4242-1",
++        );
++        assert_eq!(status, 200);
++        let reported: serde_json::Value = serde_json::from_str(&body).unwrap();
++        assert_eq!(reported["worker_pid"], 4242, "the injector probe still works");
++        assert_eq!(reported["worker_id"], "worker-4242-1");
++        assert_eq!(reported["model_id"], "orthia-31b-sensory");
++        assert!(reported["context"].is_null(), "no context until a model runs");
++        assert_eq!(reported["ambient_revision"], 0);
++        assert!(reported["uploaded_revision"].is_null());
++        assert!(reported["loaded_senses"].is_array());
++        assert!(reported["sense_details"].is_array());
 +    }
 +
      /*#[test]

@@ -1,6 +1,7 @@
 import os
 import re
 import tomllib
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,8 +97,8 @@ class ProfileConfig(BaseModel):
             if any(not path.is_absolute() for path in self.vector_overrides.values()):
                 raise ValueError("Vector overrides must be absolute engine-host paths.")
         if self.backend == "sensorybridge":
-            if not self.steering_url or not self.steering_url.startswith("https://"):
-                raise ValueError("SensoryBridge profiles require an HTTPS steering_url.")
+            if not self.steering_url or not self.steering_url.startswith(("http://", "https://")):
+                raise ValueError("SensoryBridge profiles require an http:// or https:// steering_url.")
             if not self.steering_token_env:
                 raise ValueError("SensoryBridge profiles require steering_token_env.")
             if self.adopt_legacy_presets:
@@ -177,4 +178,13 @@ def load_profiles(settings, path=None):
     default_id = document.get("default_profile") or next(iter(profiles), None)
     if default_id not in profiles:
         raise ValueError("Configure at least one profile and select a valid default_profile.")
+    for profile_id, profile in profiles.items():
+        if (profile.steering_url or "").startswith("http://"):
+            warnings.warn(
+                f"SensoryBridge profile '{profile_id}' uses plaintext http, so its bearer token is not "
+                "protected in transit. Restrict the listener to trusted clients in the engine host "
+                "firewall, serve TLS from the bridge with SENSORY_TLS_CERT_FILE and "
+                "SENSORY_TLS_KEY_FILE, or point steering_url at an https:// endpoint.",
+                stacklevel=2,
+            )
     return profiles, default_id
