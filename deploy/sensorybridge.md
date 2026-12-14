@@ -21,7 +21,9 @@ cargo build --locked --release -p sensory_payload
 GitHub Actions does this on every push to this repository, in the `bridge` job of
 [image.yml](../.github/workflows/image.yml), so the patch cannot drift from the pinned revision without
 a red check. An authenticated listener binds exactly the port it was configured with rather than moving
-to the next free one, and refuses request bodies over 64 KiB.
+to the next free one, and refuses request bodies over 64 KiB. If that port is taken, the listener logs
+`FATAL: Could not bind …` and stays down — the worker keeps inferring, it just has no steering API — so
+nothing points Studio at a port nobody configured.
 
 ## Configure the Orthia worker
 

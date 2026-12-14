@@ -268,10 +268,10 @@ index 2b38888..5da5126 100644
  name = "zmij"
  version = "1.0.23"
 diff --git a/README.md b/README.md
-index 7bbaf8f..33cb924 100644
+index 7bbaf8f..3d5620b 100644
 --- a/README.md
 +++ b/README.md
-@@ -120,7 +120,88 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
+@@ -120,7 +120,90 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
  
  You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
  
@@ -328,8 +328,10 @@ index 7bbaf8f..33cb924 100644
 +address. An authenticated listener also binds exactly the port it was configured with instead of
 +scanning upwards: steering clients hold a fixed URL, and silently moving to the next free port would
 +point them at a different worker. Unauthenticated localhost listeners keep scanning, which is how
-+several Router Mode workers share a base port. Request bodies are capped at 64 KiB and answered with
-+`413`, since a steering payload is only ever names, strengths, and file paths.
++several Router Mode workers share a base port. If the configured port is taken, the listener logs the
++failure and stays down; the inference process keeps running without a steering API. Request bodies are
++capped at 64 KiB and answered with `413`, since a steering payload is only ever names, strengths, and
++file paths.
 +
 +An authenticated steering client also has to say what it is steering. `GET /status` reports
 +`worker_id`, `model_id`, `context`, `ambient_revision`, `uploaded_revision` (the revision the
@@ -361,7 +363,7 @@ index 7bbaf8f..33cb924 100644
  
  ### 2. Load a Control Vector & Trigger a Pulse
  
-@@ -156,18 +237,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
+@@ -156,18 +239,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
  
  ## HTTP API Reference
  
@@ -383,7 +385,7 @@ index 7bbaf8f..33cb924 100644
  | `POST /clear` | Clear active impulses (and ambient senses unless `impulses_only: true`) |
  | `POST /telemetry` | Enable/disable live `l_out` proprioception callback and set `probe_layer` |
  | `GET /telemetry` | Read latest proprioception sample and rolling 128-token history |
-@@ -227,10 +308,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
+@@ -227,10 +310,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
  ```json
  {
    "sense": "warm_touch",
