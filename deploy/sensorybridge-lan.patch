@@ -675,7 +675,7 @@ index a9a0865..efba04e 100644
                      println!(
                          "[SensoryBridge] Applied live cvec layers {}..={} (n_embd={}, len={}, rc={})",
 diff --git a/payload/src/server.rs b/payload/src/server.rs
-index 8aae1d1..33a3eed 100644
+index 8aae1d1..419865c 100644
 --- a/payload/src/server.rs
 +++ b/payload/src/server.rs
 @@ -6,7 +6,7 @@ use std::io::Read;
@@ -1297,7 +1297,7 @@ index 8aae1d1..33a3eed 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -810,6 +1086,219 @@ mod tests {
+@@ -810,6 +1086,227 @@ mod tests {
          assert!(parse_bind_host("not-an-ip").is_err());
      }
  
@@ -1337,7 +1337,10 @@ index 8aae1d1..33a3eed 100644
 +        body: Option<&str>,
 +    ) -> (u16, String) {
 +        use std::io::{Read, Write};
-+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
++        let Ok(mut socket) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
++            // The listener may still be binding; the caller retries.
++            return (0, String::new());
++        };
 +        socket
 +            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
 +            .unwrap();
@@ -1396,7 +1399,12 @@ index 8aae1d1..33a3eed 100644
 +        std::thread::spawn(|| run_http_server(4242));
 +
 +        let bearer = format!("Bearer {token}");
-+        let accepted = (0..100).any(|_| http(port, "GET", "/status", Some(&bearer), None).0 == 200);
++        let accepted = (0..100).any(|attempt| {
++            if attempt > 0 {
++                std::thread::sleep(std::time::Duration::from_millis(50));
++            }
++            http(port, "GET", "/status", Some(&bearer), None).0 == 200
++        });
 +        assert!(accepted, "the listener never served 127.0.0.1:{port}");
 +
 +        assert_eq!(http(port, "GET", "/status", None, None).0, 401);
