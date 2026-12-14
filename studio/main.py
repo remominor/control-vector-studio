@@ -9,7 +9,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Path as RoutePath, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StrictInt, TypeAdapter
+from pydantic import BaseModel, ConfigDict, StrictInt, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from studio.backends.base import Update, UpstreamError
@@ -17,6 +17,11 @@ from studio.backends.basalt import BasaltStudio
 from studio.backends.ik_llama import Studio
 from studio.config import Settings, load_profiles
 from studio.workshop import workshop_router
+
+
+class Revision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str
 
 
 class SavePreset(BaseModel):
@@ -200,6 +205,22 @@ def create_app(settings=None, transport=None, preset_path=None, *, profiles_path
         if request.headers.get("x-studio-action") != "connect":
             raise HTTPException(403, "Use the studio to connect.")
         return await read(request, response, connect=True)
+
+    @app.post("/api/adopt")
+    @app.post("/api/profiles/{profile_id}/adopt", openapi_extra=PROFILE_PATH)
+    async def adopt(revision: Revision, request: Request, response: Response):
+        if request.headers.get("x-studio-action") != "adopt":
+            raise HTTPException(403, "Use the studio to adopt steering.")
+        profile_id, studio = selected(request)
+        adopt_profile = getattr(studio, "adopt", None)
+        if adopt_profile is None:
+            raise HTTPException(422, "Only SensoryBridge profiles have externally managed steering.")
+        response.headers["Cache-Control"] = "no-store"
+        async with studio.lock:
+            try:
+                return {**await adopt_profile(revision.revision), "profile_id": profile_id}
+            except UpstreamError as exc:
+                raise HTTPException(502, str(exc)) from exc
 
     @app.put("/api/steering")
     @app.put("/api/profiles/{profile_id}/steering", openapi_extra=PROFILE_PATH)

@@ -66,12 +66,28 @@ uv run --locked pytest -q
 docker build --target test .
 ```
 
-To check the Gemma vector files offline, run `uv run python -m studio.verify` where the files are available. To check live steering, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
+To check the control-vector files, run `uv run python -m studio.verify` where the files are readable. It resolves the same paths the engine resolves, a profile's `vector_overrides` included, so a file the worker will never open cannot pass the check and a file it will open cannot be missed. `--profile <id>` selects a profile from `profiles.toml` (default: `default_profile`), and `--profiles-file <path>` points at the file the container mounts; `STUDIO_PROFILES_FILE` is the default for both.
+
+A container cannot read vectors that live on the inference workstation, so the check is split in two. Record what the engine resolves, on the engine host:
+
+```sh
+python -m studio.verify --profiles-file /path/to/profiles.toml --profile orthia --emit-manifest orthia-vectors.json
+```
+
+The manifest holds the resolved path, byte size, embedding width, dense layer range, dtype and tensor count of every vector that profile uses. A path that is not readable there is listed with the reason rather than aborting the run, so an incomplete manifest still names the gap. Copy it to the machine that runs Studio and check it there:
+
+```sh
+uv run python -m studio.verify --profile orthia --check-manifest orthia-vectors.json
+```
+
+That check refuses a manifest emitted for a different profile or model, a vector that has gone missing or appeared since, a direction stored as F16 (a stock `llama.cpp` fork will not apply it), and files whose width or layer range would load as unequal dense layouts. Manifests describe `ik_llama.cpp` files.
+
+To check live steering end to end, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
 
 The Studio API accepts integer percentage points in steps of five. Read the current revision and strengths from `GET /api/state`, then send `{"revision":"…","strengths":{…}}` to `PUT /api/steering`.
 
 
-With profiles configured, use `GET /api/profiles` to list them. Use `/api/profiles/{id}/availability` for discovery without starting a model, then `POST /api/profiles/{id}/connect` with `X-Studio-Action: connect` to open the engine. The same prefix exposes `state`, `steering`, and `presets`. The old unscoped endpoints address the default profile.
+With profiles configured, use `GET /api/profiles` to list them. Use `/api/profiles/{id}/availability` for discovery without starting a model, then `POST /api/profiles/{id}/connect` with `X-Studio-Action: connect` to open the engine. The same prefix exposes `state`, `steering`, `presets`, and `adopt`. `POST …/adopt` with `X-Studio-Action: adopt` and the current revision takes ownership of ambient strengths that another client set on the same worker; it writes nothing to the engine. The old unscoped endpoints address the default profile.
 
 ## Vector Workshop
 

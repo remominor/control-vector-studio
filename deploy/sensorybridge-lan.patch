@@ -268,10 +268,10 @@ index 2b38888..5da5126 100644
  name = "zmij"
  version = "1.0.23"
 diff --git a/README.md b/README.md
-index 7bbaf8f..2f5c227 100644
+index 7bbaf8f..33cb924 100644
 --- a/README.md
 +++ b/README.md
-@@ -120,7 +120,64 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
+@@ -120,7 +120,88 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
  
  You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
  
@@ -325,19 +325,43 @@ index 7bbaf8f..2f5c227 100644
 +Plain HTTP carries that bearer token in the clear. Bind a LAN address only, restrict the port to
 +clients you trust in the host firewall, or set `SENSORY_TLS_CERT_FILE` and `SENSORY_TLS_KEY_FILE`.
 +The payload logs a warning at startup when it is authenticated over plain HTTP on a non-loopback
-+address.
++address. An authenticated listener also binds exactly the port it was configured with instead of
++scanning upwards: steering clients hold a fixed URL, and silently moving to the next free port would
++point them at a different worker. Unauthenticated localhost listeners keep scanning, which is how
++several Router Mode workers share a base port. Request bodies are capped at 64 KiB and answered with
++`413`, since a steering payload is only ever names, strengths, and file paths.
 +
 +An authenticated steering client also has to say what it is steering. `GET /status` reports
-+`worker_id`, `model_id`, `context`, `ambient_revision`, and `uploaded_revision` (the revision the
-+inference hook last accepted). `POST /ambient` takes the first three plus `expected_revision` and
-+answers `409` when any of them no longer matches, so a write prepared for a replaced worker or a
-+superseded revision is refused instead of silently landing on the new one. `ambient_revision`
-+advances on every accepted ambient write and on `POST /clear`. On an unauthenticated localhost
-+listener these identity fields stay optional, so existing scripts keep working unchanged.
++`worker_id`, `model_id`, `context`, `ambient_revision`, `uploaded_revision` (the revision the
++inference hook last accepted), and `upload_state` with `upload_failures`. `POST /ambient` takes the
++first three plus `expected_revision` and answers `409` when any of them no longer matches, so a
++write prepared for a replaced worker or a superseded revision is refused instead of silently landing
++on the new one. On an unauthenticated localhost listener these identity fields stay optional, so
++existing scripts keep working unchanged.
++
++`ambient_revision` advances on every accepted ambient write, on `POST /clear`, and whenever the
++blend the hook is holding stops describing the settings a client read: `POST /load`, `POST /load-dir`, `POST /unload` and
++`POST /config` all invalidate the cached blends and echo the new revision, so a
++client that loaded a vector in another window re-reads its inventory instead of waiting for a
++confirmation that never comes.
++
++`upload_state` tells a steering client what the inference hook actually did about the blend it was
++asked for, because "the setting was stored" and "the model is steering" are different claims:
++
++| state | meaning |
++| --- | --- |
++| `pending` | accepted by the listener; no inference step has uploaded it yet |
++| `applied` | the hook uploaded it and the engine accepted the control vector |
++| `unchanged` | the blend already matched, so no upload was needed and this revision is satisfied |
++| `failed` | the engine refused the upload; `upload_failures` counts the consecutive refusals |
++
++A refused upload drops the cached blend and is retried, backed off by `update_interval` doubling per
++consecutive failure and capped at 1024 steps, so a worker that rejects control vectors on some tokens
++still converges instead of going quiet forever.
  
  ### 2. Load a Control Vector & Trigger a Pulse
  
-@@ -156,18 +213,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
+@@ -156,18 +237,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
  
  ## HTTP API Reference
  
@@ -359,7 +383,7 @@ index 7bbaf8f..2f5c227 100644
  | `POST /clear` | Clear active impulses (and ambient senses unless `impulses_only: true`) |
  | `POST /telemetry` | Enable/disable live `l_out` proprioception callback and set `probe_layer` |
  | `GET /telemetry` | Read latest proprioception sample and rolling 128-token history |
-@@ -227,10 +284,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
+@@ -227,10 +308,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
  ```json
  {
    "sense": "warm_touch",
@@ -525,27 +549,76 @@ index 4b30d88..4eb3670 100644
  serde_json = "1.0"
  once_cell = "1.19"
 diff --git a/payload/src/engine.rs b/payload/src/engine.rs
-index 145e4f1..8a21f6d 100644
+index 145e4f1..117b627 100644
 --- a/payload/src/engine.rs
 +++ b/payload/src/engine.rs
-@@ -153,6 +153,8 @@ pub struct ContextTracker {
+@@ -142,6 +142,30 @@ pub struct TelemetrySample {
+     pub cosines: HashMap<String, f32>,
+ }
+ 
++/// What the inference hook last did about the blend the steering API asked for.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum UploadState {
++    /// The API accepted a change; no eligible decode step has applied it yet.
++    Pending,
++    /// The engine accepted the blend at the revision the API reported.
++    Applied,
++    /// An eligible step ran and the applied buffer already matched, so nothing was sent.
++    Unchanged,
++    /// The engine refused the blend; the next eligible step retries after a bounded backoff.
++    Failed,
++}
++
++impl UploadState {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            UploadState::Pending => "pending",
++            UploadState::Applied => "applied",
++            UploadState::Unchanged => "unchanged",
++            UploadState::Failed => "failed",
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub struct ContextTracker {
+     pub model: Option<ModelInfo>,
+@@ -153,6 +177,14 @@ pub struct ContextTracker {
      pub last_applied_buf: Vec<f32>,
      pub last_cvec_rc: i32,
      pub steps_since_upload: usize,
 +    /// Ambient revision that this context last accepted into the inference hook.
 +    pub ambient_upload_revision: Option<u64>,
++    /// Consecutive rejected uploads; drives the bounded retry backoff.
++    pub upload_failures: u32,
++    /// Decode steps to wait before retrying a rejected blend.
++    pub retry_after_steps: usize,
++    /// What the last eligible step did about the requested blend.
++    pub upload_state: UploadState,
  }
  
  impl ContextTracker {
-@@ -167,6 +169,7 @@ impl ContextTracker {
+@@ -167,6 +199,10 @@ impl ContextTracker {
              last_applied_buf: Vec::new(),
              last_cvec_rc: 0,
              steps_since_upload: 0,
 +            ambient_upload_revision: None,
++            upload_failures: 0,
++            retry_after_steps: 0,
++            upload_state: UploadState::Unchanged,
          }
      }
  }
-@@ -233,6 +236,8 @@ pub struct SensoryState {
+@@ -181,6 +217,8 @@ pub struct ContextSummary {
+     pub eval_cb_attached: bool,
+     pub applied_range: Option<(i32, i32)>,
+     pub last_cvec_rc: i32,
++    pub upload_state: String,
++    pub upload_failures: u32,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -233,6 +271,8 @@ pub struct SensoryState {
      pub latest_cosines: HashMap<String, f32>,
      pub senses: HashMap<String, SenseVector>,
      pub ambient: HashMap<String, f32>,
@@ -554,7 +627,7 @@ index 145e4f1..8a21f6d 100644
      pub active_impulses: Vec<Impulse>,
      pub contexts: HashMap<usize, ContextTracker>,
      pub total_decode_calls: u64,
-@@ -242,6 +247,8 @@ pub struct SensoryState {
+@@ -242,6 +282,8 @@ pub struct SensoryState {
      pub skipped_ctx_calls: u64,
      pub skipped_prefill_calls: u64,
      pub last_ctx_ptr: usize,
@@ -563,7 +636,7 @@ index 145e4f1..8a21f6d 100644
      pub last_cvec_rc: i32,
      pub hooked_targets: Vec<(String, usize)>,
  }
-@@ -262,6 +269,7 @@ impl SensoryState {
+@@ -262,6 +304,7 @@ impl SensoryState {
              latest_cosines: HashMap::new(),
              senses: HashMap::new(),
              ambient: HashMap::new(),
@@ -571,7 +644,7 @@ index 145e4f1..8a21f6d 100644
              active_impulses: Vec::new(),
              contexts: HashMap::new(),
              total_decode_calls: 0,
-@@ -271,6 +279,7 @@ impl SensoryState {
+@@ -271,6 +314,7 @@ impl SensoryState {
              skipped_ctx_calls: 0,
              skipped_prefill_calls: 0,
              last_ctx_ptr: 0,
@@ -579,19 +652,70 @@ index 145e4f1..8a21f6d 100644
              last_cvec_rc: 0,
              hooked_targets: Vec::new(),
          }
-@@ -594,13 +603,37 @@ impl SensoryState {
+@@ -588,17 +632,84 @@ impl SensoryState {
+                 eval_cb_attached: c.eval_cb_attached,
+                 applied_range: c.last_applied_range,
+                 last_cvec_rc: c.last_cvec_rc,
++                upload_state: c.upload_state.as_str().to_string(),
++                upload_failures: c.upload_failures,
+             })
+             .collect();
+         list.sort_by(|a, b| b.decode_calls.cmp(&a.decode_calls));
          list
      }
  
 -    pub fn record_cvec_rc(&mut self, ctx_ptr: usize, rc: i32) {
 +    pub fn record_cvec_rc(&mut self, ctx_ptr: usize, rc: i32, ambient_revision: Option<u64>) {
          self.last_cvec_rc = rc;
-         if let Some(tracker) = self.contexts.get_mut(&ctx_ptr) {
-             tracker.last_cvec_rc = rc;
-+            tracker.ambient_upload_revision = if rc == 0 { ambient_revision } else { None };
-         }
-     }
- 
+-        if let Some(tracker) = self.contexts.get_mut(&ctx_ptr) {
+-            tracker.last_cvec_rc = rc;
++        let Some(tracker) = self.contexts.get_mut(&ctx_ptr) else {
++            return;
++        };
++        tracker.last_cvec_rc = rc;
++        if rc == 0 {
++            if let Some(revision) = ambient_revision {
++                tracker.ambient_upload_revision = Some(revision);
++            }
++            tracker.upload_failures = 0;
++            tracker.retry_after_steps = 0;
++            tracker.upload_state = UploadState::Applied;
++            return;
++        }
++        // The engine refused the blend. Cache invalidation is the whole fix: while the applied
++        // buffer still matched the desired one, every later step skipped the upload and the
++        // refused vector was never sent again.
++        tracker.last_applied_buf.clear();
++        tracker.last_applied_range = None;
++        tracker.ambient_upload_revision = None;
++        tracker.steps_since_upload = 0;
++        tracker.upload_failures = tracker.upload_failures.saturating_add(1);
++        let wait = self
++            .update_interval
++            .max(1)
++            .saturating_mul(1usize << tracker.upload_failures.min(8));
++        tracker.retry_after_steps = wait.min(1024);
++        tracker.upload_state = UploadState::Failed;
++    }
++
++    /// The ambient revision an upload by `ctx_ptr` at this batch would satisfy, if any.
++    pub fn ambient_revision_for(&self, ctx_ptr: usize, batch: &BatchMeta) -> Option<u64> {
++        let speculative = self.decode_only && batch.n_tokens > 1;
++        (self.steering_ctx_ptr == ctx_ptr && !speculative).then_some(self.ambient_revision)
++    }
++
++    /// Invalidate every cached blend because the vectors or steering configuration behind them
++    /// changed. A steering client holding the previous revision must re-read before writing.
++    pub fn invalidate_steering(&mut self) {
++        self.ambient_revision += 1;
++        for tracker in self.contexts.values_mut() {
++            tracker.last_applied_buf.clear();
++            tracker.last_applied_range = None;
++            tracker.ambient_upload_revision = None;
++            tracker.upload_state = UploadState::Pending;
++        }
++    }
++
 +    /// Apply one persistent ambient strength and bump the revision when it is accepted.
 +    /// Returns false when the sense is not loaded.
 +    pub fn set_ambient(&mut self, sense: &str, strength: f32) -> bool {
@@ -602,7 +726,7 @@ index 145e4f1..8a21f6d 100644
 +            self.ambient.remove(sense);
 +        } else {
 +            self.ambient.insert(sense.to_string(), strength);
-+        }
+         }
 +        self.ambient_revision += 1;
 +        true
 +    }
@@ -613,12 +737,10 @@ index 145e4f1..8a21f6d 100644
 +            .get(&self.steering_ctx_ptr)
 +            .filter(|tracker| tracker.model.is_some())
 +            .map(|_| self.steering_ctx_ptr)
-+    }
-+
+     }
+ 
      /// Record a live proprioception hidden-state vector from `l_out-{layer}` and project onto
-     /// all loaded senses that have a direction vector at `layer`.
-     pub fn record_probe_hidden(&mut self, ctx_ptr: usize, layer: i32, hidden: &[f32]) -> TelemetrySample {
-@@ -686,6 +719,11 @@ impl SensoryState {
+@@ -686,6 +797,11 @@ impl SensoryState {
              }
          }
  
@@ -630,8 +752,194 @@ index 145e4f1..8a21f6d 100644
          let set_mode = if tracker.applied_mode != Some(self.cvec_mode) {
              tracker.applied_mode = Some(self.cvec_mode);
              Some(self.cvec_mode)
+@@ -925,6 +1041,11 @@ impl SensoryState {
+             }
+         }
+ 
++        // The revision an upload at this step would satisfy. Draft contexts and speculative
++        // verification batches never carry a blend, so they satisfy nothing. Computed after the
++        // tracker borrow above ends, since it reads other fields of self.
++        let ambient_revision = self.ambient_revision_for(ctx_ptr, &batch);
++
+         let interval = self.update_interval.max(1);
+         let tracker = self.contexts.get_mut(&ctx_ptr).unwrap();
+ 
+@@ -932,6 +1053,15 @@ impl SensoryState {
+         {
+             if tracker.last_applied_buf == blended {
+                 tracker.steps_since_upload += 1;
++                // The context already holds exactly what the API asked for, so no upload will ever
++                // be sent for this revision. Record it as satisfied rather than leaving a steering
++                // client waiting for one.
++                if tracker.last_cvec_rc == 0 {
++                    if let Some(revision) = ambient_revision {
++                        tracker.ambient_upload_revision = Some(revision);
++                    }
++                    tracker.upload_state = UploadState::Unchanged;
++                }
+                 return StepPlan {
+                     set_mode,
+                     set_eval_cb,
+@@ -948,7 +1078,18 @@ impl SensoryState {
+             }
+         }
+ 
++        // A rejected blend must be retried, but not pushed into the engine on every token.
++        if tracker.upload_failures > 0 && tracker.steps_since_upload < tracker.retry_after_steps {
++            tracker.steps_since_upload += 1;
++            return StepPlan {
++                set_mode,
++                set_eval_cb,
++                action: StepAction::None,
++            };
++        }
++
+         tracker.has_active_cvec = true;
++        tracker.upload_state = UploadState::Pending;
+         tracker.last_applied_range = Some((eff_il_start, eff_il_end));
+         tracker.last_applied_buf = blended.clone();
+         tracker.steps_since_upload = 1;
+@@ -1293,4 +1434,138 @@ mod tests {
+ 
+         let _ = std::fs::remove_dir_all(&tmp);
+     }
++
++    #[test]
++    fn a_refused_upload_is_retried_instead_of_being_cached_as_applied() {
++        let mut st = SensoryState::new();
++        st.insert_sense("focus", mock_sense(2, &[(2, vec![1.0, 0.0])]));
++        assert!(st.set_ambient("focus", 1.0));
++
++        let ptr = 0x3000;
++        assert!(matches!(
++            st.compute_step(ptr, Some(mock_model(2, 4)), BatchMeta::default()).action,
++            StepAction::Apply { .. }
++        ));
++        st.record_cvec_rc(ptr, -1, Some(st.ambient_revision));
++
++        let tracker = &st.contexts[&ptr];
++        assert_eq!(tracker.upload_state, UploadState::Failed);
++        assert_eq!(tracker.last_cvec_rc, -1);
++        // This was the bug: while the cached buffer still equalled the desired blend, every later
++        // step skipped the upload, so a refused vector was never sent again.
++        assert!(tracker.last_applied_buf.is_empty(), "refused blend must not stay cached");
++        assert_eq!(tracker.ambient_upload_revision, None);
++
++        // The retry is backed off, then happens.
++        assert_eq!(
++            st.compute_step(ptr, None, BatchMeta::default()).action,
++            StepAction::None,
++            "a refused blend retries after a bounded backoff, not on the very next token"
++        );
++        assert_eq!(
++            st.compute_step(ptr, None, BatchMeta::default()).action,
++            StepAction::None
++        );
++        assert!(
++            matches!(
++                st.compute_step(ptr, None, BatchMeta::default()).action,
++                StepAction::Apply { .. }
++            ),
++            "the refused blend was never retried"
++        );
++    }
++
++    #[test]
++    fn a_successful_upload_clears_the_retry_backoff() {
++        let mut st = SensoryState::new();
++        st.insert_sense("focus", mock_sense(2, &[(2, vec![1.0, 0.0])]));
++        st.set_ambient("focus", 1.0);
++        let ptr = 0x3100;
++
++        st.compute_step(ptr, Some(mock_model(2, 4)), BatchMeta::default());
++        for _ in 0..12 {
++            st.record_cvec_rc(ptr, -1, None);
++            st.compute_step(ptr, None, BatchMeta::default());
++        }
++        assert!(st.contexts[&ptr].upload_failures >= 10);
++        assert!(st.contexts[&ptr].retry_after_steps <= 1024, "the backoff must stay bounded");
++
++        st.record_cvec_rc(ptr, 0, Some(4));
++        let tracker = &st.contexts[&ptr];
++        assert_eq!(tracker.upload_state, UploadState::Applied);
++        assert_eq!(tracker.upload_failures, 0);
++        assert_eq!(tracker.retry_after_steps, 0);
++        assert_eq!(tracker.ambient_upload_revision, Some(4));
++    }
++
++    #[test]
++    fn a_blend_that_already_matches_satisfies_the_revision_instead_of_waiting_forever() {
++        let mut st = SensoryState::new();
++        st.insert_sense("focus", mock_sense(2, &[(2, vec![1.0, 0.0])]));
++        st.set_ambient("focus", 1.0);
++        let ptr = 0x4000;
++
++        assert!(matches!(
++            st.compute_step(ptr, Some(mock_model(2, 4)), BatchMeta::default()).action,
++            StepAction::Apply { .. }
++        ));
++        st.record_cvec_rc(ptr, 0, Some(st.ambient_revision));
++        assert_eq!(st.contexts[&ptr].upload_state, UploadState::Applied);
++
++        // A later write that lands on the same blend will never produce an upload. Without this
++        // bookkeeping a steering client waits on a revision that nothing is ever going to send.
++        st.ambient_revision = 7;
++        assert_eq!(
++            st.compute_step(ptr, None, BatchMeta::default()).action,
++            StepAction::None
++        );
++        let tracker = &st.contexts[&ptr];
++        assert_eq!(tracker.upload_state, UploadState::Unchanged);
++        assert_eq!(tracker.ambient_upload_revision, Some(7));
++    }
++
++    #[test]
++    fn replacing_a_vector_invalidates_cached_blends_and_bumps_the_revision() {
++        let mut st = SensoryState::new();
++        st.insert_sense("focus", mock_sense(2, &[(2, vec![1.0, 0.0])]));
++        st.set_ambient("focus", 1.0);
++        let ptr = 0x4100;
++        st.compute_step(ptr, Some(mock_model(2, 4)), BatchMeta::default());
++        st.record_cvec_rc(ptr, 0, Some(st.ambient_revision));
++
++        let before = st.ambient_revision;
++        st.invalidate_steering();
++
++        assert_eq!(st.ambient_revision, before + 1, "clients must see a new revision");
++        let tracker = &st.contexts[&ptr];
++        assert!(tracker.last_applied_buf.is_empty());
++        assert_eq!(tracker.last_applied_range, None);
++        assert_eq!(tracker.ambient_upload_revision, None);
++        assert_eq!(tracker.upload_state, UploadState::Pending);
++    }
++
++    #[test]
++    fn a_speculative_batch_satisfies_no_revision() {
++        let mut st = SensoryState::new();
++        st.insert_sense("focus", mock_sense(2, &[(2, vec![1.0, 0.0])]));
++        st.set_ambient("focus", 1.0);
++        st.steering_ctx_ptr = 0x5000;
++        st.ambient_revision = 3;
++
++        let speculative = BatchMeta {
++            n_tokens: 4,
++            ..Default::default()
++        };
++        st.decode_only = true;
++        assert_eq!(st.ambient_revision_for(0x5000, &speculative), None);
++        assert_eq!(
++            st.ambient_revision_for(0x5000, &BatchMeta::default()),
++            Some(3)
++        );
++
++        // A draft context is never the steering context, so it can never satisfy a revision.
++        assert_eq!(st.ambient_revision_for(0x9999, &BatchMeta::default()), None);
++        st.decode_only = false;
++        assert_eq!(st.ambient_revision_for(0x5000, &speculative), Some(3));
++    }
+ }
 diff --git a/payload/src/hooks.rs b/payload/src/hooks.rs
-index a9a0865..efba04e 100644
+index a9a0865..503b003 100644
 --- a/payload/src/hooks.rs
 +++ b/payload/src/hooks.rs
 @@ -126,7 +126,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
@@ -643,20 +951,18 @@ index a9a0865..efba04e 100644
          let Ok(mut st) = STATE.lock() else {
              return;
          };
-@@ -145,7 +145,11 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -145,7 +145,9 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
          } else {
              None
          };
 -        (plan, probe_l, log)
 +        // Only a decode on the steering context proves that the ambient set reached inference.
-+        let ambient_revision = (st.steering_ctx_ptr == ctx as usize
-+            && !(st.decode_only && batch_meta.n_tokens > 1))
-+            .then_some(st.ambient_revision);
++        let ambient_revision = st.ambient_revision_for(ctx as usize, &batch_meta);
 +        (plan, probe_l, log, ambient_revision)
      };
  
      PROBE_LAYER.store(probe_layer_val, Ordering::Relaxed);
-@@ -192,7 +196,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -192,7 +194,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
              }
              let rc = (api.set_cvec)(ctx, std::ptr::null(), 0, n_embd, -1, -1);
              if let Ok(mut st) = STATE.lock() {
@@ -665,7 +971,7 @@ index a9a0865..efba04e 100644
              }
              println!("[SensoryBridge] Cleared active control vector (rc={})", rc);
          }
-@@ -215,7 +219,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
+@@ -215,7 +217,7 @@ unsafe fn run_sensory_step(ctx: *mut c_void, batch_meta: BatchMeta) {
              );
              if let Ok(mut st) = STATE.lock() {
                  let first_upload = st.total_cvec_uploads == 1;
@@ -675,7 +981,7 @@ index a9a0865..efba04e 100644
                      println!(
                          "[SensoryBridge] Applied live cvec layers {}..={} (n_embd={}, len={}, rc={})",
 diff --git a/payload/src/server.rs b/payload/src/server.rs
-index 8aae1d1..419865c 100644
+index 8aae1d1..87fdc42 100644
 --- a/payload/src/server.rs
 +++ b/payload/src/server.rs
 @@ -6,7 +6,7 @@ use std::io::Read;
@@ -854,18 +1160,49 @@ index 8aae1d1..419865c 100644
  struct SseReader {
      rx: mpsc::Receiver<String>,
      buf: Vec<u8>,
-@@ -152,12 +305,20 @@ pub fn parse_bind_host(raw: &str) -> Result<IpAddr, String> {
+@@ -152,23 +305,55 @@ pub fn parse_bind_host(raw: &str) -> Result<IpAddr, String> {
          .map_err(|_| format!("Invalid bind host IP: '{}'", raw))
  }
  
 -pub fn bind_http_server(host: IpAddr, base_port: u16) -> Result<(Server, SocketAddr), String> {
++/// Steering payloads are tiny: names, strengths, and file paths. Anything larger is a client
++/// mistake or an attempt to grow the inference process's heap, and is refused rather than read.
++const MAX_BODY_BYTES: u64 = 64 * 1024;
++
++/// Read a POST body, refusing anything over the limit. A read error leaves the body empty so the
++/// handlers report it as invalid JSON, which is what they already did.
++fn read_bounded_body<R: std::io::Read>(reader: &mut R, into: &mut String) -> bool {
++    let mut raw: Vec<u8> = Vec::new();
++    let mut buffer = [0u8; 8 * 1024];
++    loop {
++        match reader.read(&mut buffer) {
++            Ok(0) => break,
++            Ok(read) => {
++                raw.extend_from_slice(&buffer[..read]);
++                if raw.len() as u64 > MAX_BODY_BYTES {
++                    return false;
++                }
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
++            Err(_) => break,
++        }
++    }
++    *into = String::from_utf8_lossy(&raw).into_owned();
++    true
++}
++
 +pub fn bind_http_server(
 +    host: IpAddr,
 +    base_port: u16,
 +    ssl: &Option<SslConfig>,
++    scan_ports: bool,
 +) -> Result<(Server, SocketAddr), String> {
      let mut last_err = String::new();
-     for offset in 0..16u16 {
+-    for offset in 0..16u16 {
++    // An authenticated listener keeps the port it was configured with: steering clients connect to
++    // a fixed URL, and silently moving to the next free port would point them at another worker.
++    let span = if scan_ports { 16 } else { 0 };
++    for offset in 0..=span {
          let port = base_port.saturating_add(offset);
          let addr = SocketAddr::new(host, port);
 -        match Server::http(addr) {
@@ -877,7 +1214,19 @@ index 8aae1d1..419865c 100644
              Ok(server) => return Ok((server, addr)),
              Err(e) => last_err = e.to_string(),
          }
-@@ -191,21 +352,83 @@ pub fn run_http_server(my_pid: u32) {
+     }
+-    Err(format!(
+-        "Could not bind {}:{}..{}: {}",
+-        host,
+-        base_port,
+-        base_port.saturating_add(16),
+-        last_err
+-    ))
++    Err(format!("Could not bind {}:{}: {}", host, base_port, last_err))
+ }
+ 
+ pub fn run_http_server(my_pid: u32) {
+@@ -191,21 +376,83 @@ pub fn run_http_server(my_pid: u32) {
          _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
      };
  
@@ -916,7 +1265,7 @@ index 8aae1d1..419865c 100644
 +    let scheme = if ssl.is_some() { "https" } else { "http" };
 +    let authenticated = config.token.is_some();
 +
-+    let (mut server, mut bound_addr) = match bind_http_server(bound, base_port, &ssl) {
++    let (mut server, mut bound_addr) = match bind_http_server(bound, base_port, &ssl, !authenticated) {
          Ok(pair) => pair,
          Err(e) => {
 -            eprintln!("[SensoryBridge PID={}] FATAL: {}", my_pid, e);
@@ -966,7 +1315,7 @@ index 8aae1d1..419865c 100644
  
      loop {
          let mut rebind_target: Option<(IpAddr, u16)> = None;
-@@ -217,23 +440,31 @@ pub fn run_http_server(my_pid: u32) {
+@@ -217,23 +464,50 @@ pub fn run_http_server(my_pid: u32) {
              let method = req.method().clone();
  
              if method == Method::Options {
@@ -1009,10 +1358,29 @@ index 8aae1d1..419865c 100644
 +                }
 +            }
 +
++            // Read the body once, bounded, before any handler sees it.
++            let body = if method == Method::Post {
++                let mut body = String::new();
++                if read_bounded_body(&mut req.as_reader(), &mut body) {
++                    body
++                } else {
++                    let response = with_cors(
++                        Response::from_string(json_error("request body too large"))
++                            .with_status_code(StatusCode(413))
++                            .with_header(json_header.clone()),
++                        &cors_header,
++                    );
++                    let _ = req.respond(response);
++                    continue;
++                }
++            } else {
++                String::new()
++            };
++
              if method == Method::Get && url == "/telemetry/stream" {
                  let (tx, rx) = mpsc::sync_channel::<String>(64);
                  let _ = tx.try_send(": connected\n\n".to_string());
-@@ -244,25 +475,21 @@ pub fn run_http_server(my_pid: u32) {
+@@ -244,35 +518,36 @@ pub fn run_http_server(my_pid: u32) {
                      st.telemetry_enabled = true;
                      PROBE_LAYER.store(st.effective_probe_layer(), Ordering::Relaxed);
                  }
@@ -1047,8 +1415,11 @@ index 8aae1d1..419865c 100644
                      let _ = req.respond(resp);
                  });
                  continue;
-@@ -273,6 +500,13 @@ pub fn run_http_server(my_pid: u32) {
-                 let _ = req.as_reader().read_to_string(&mut body);
+             }
+ 
+             if method == Method::Post && url == "/rebind" {
+-                let mut body = String::new();
+-                let _ = req.as_reader().read_to_string(&mut body);
                  let (status_code, reply, pending) = match serde_json::from_str::<RebindReq>(&body) {
                      Ok(cfg) => match parse_bind_host(&cfg.host) {
 +                        Ok(new_ip) if rebind_denied(new_ip, config.allow_rebind) => (
@@ -1061,7 +1432,7 @@ index 8aae1d1..419865c 100644
                          Ok(new_ip) => {
                              let new_port = cfg.port.filter(|&p| p > 0).unwrap_or(port);
                              let same = new_ip == bound_addr.ip() && new_port == port;
-@@ -303,12 +537,12 @@ pub fn run_http_server(my_pid: u32) {
+@@ -303,12 +578,12 @@ pub fn run_http_server(my_pid: u32) {
                          None,
                      ),
                  };
@@ -1078,9 +1449,14 @@ index 8aae1d1..419865c 100644
                  if let Some(target) = pending {
                      rebind_target = Some(target);
                      break;
-@@ -321,15 +555,23 @@ pub fn run_http_server(my_pid: u32) {
-                 let _ = req.as_reader().read_to_string(&mut body);
+@@ -316,20 +591,24 @@ pub fn run_http_server(my_pid: u32) {
+                 continue;
              }
+ 
+-            let mut body = String::new();
+-            if method == Method::Post {
+-                let _ = req.as_reader().read_to_string(&mut body);
+-            }
  
 -            let (status_code, reply) =
 -                handle_api_request(&method, &url, &body, my_pid, &bound_host_str, port);
@@ -1108,16 +1484,16 @@ index 8aae1d1..419865c 100644
          }
  
          if let Some((new_ip, new_port)) = rebind_target {
-@@ -337,7 +579,7 @@ pub fn run_http_server(my_pid: u32) {
+@@ -337,7 +616,7 @@ pub fn run_http_server(my_pid: u32) {
              drop(server);
              let mut rebound = Err(String::new());
              for attempt in 0..10 {
 -                match bind_http_server(new_ip, new_port) {
-+                match bind_http_server(new_ip, new_port, &ssl) {
++                match bind_http_server(new_ip, new_port, &ssl, false) {
                      Ok(pair) => {
                          rebound = Ok(pair);
                          break;
-@@ -355,8 +597,8 @@ pub fn run_http_server(my_pid: u32) {
+@@ -355,8 +634,8 @@ pub fn run_http_server(my_pid: u32) {
                      server = new_srv;
                      bound_addr = new_addr;
                      println!(
@@ -1128,16 +1504,16 @@ index 8aae1d1..419865c 100644
                      );
                  }
                  Err(e) => {
-@@ -364,7 +606,7 @@ pub fn run_http_server(my_pid: u32) {
+@@ -364,7 +643,7 @@ pub fn run_http_server(my_pid: u32) {
                          "[SensoryBridge PID={}] Rebind to {}:{} failed ({}); restoring http://{}",
                          my_pid, new_ip, new_port, e, bound_addr
                      );
 -                    match bind_http_server(bound_addr.ip(), bound_addr.port()) {
-+                    match bind_http_server(bound_addr.ip(), bound_addr.port(), &ssl) {
++                    match bind_http_server(bound_addr.ip(), bound_addr.port(), &ssl, false) {
                          Ok((old_srv, old_addr)) => {
                              server = old_srv;
                              bound_addr = old_addr;
-@@ -392,6 +634,8 @@ fn handle_api_request(
+@@ -392,6 +671,8 @@ fn handle_api_request(
      my_pid: u32,
      bound_host_str: &str,
      port: u16,
@@ -1146,11 +1522,10 @@ index 8aae1d1..419865c 100644
  ) -> (u16, String) {
      match (method, url) {
          (Method::Get, "/status") => match STATE.lock() {
-@@ -442,7 +686,25 @@ fn handle_api_request(
+@@ -442,6 +723,26 @@ fn handle_api_request(
                          "update_interval": st.update_interval,
                          "model": st.primary_model_info(),
                          "contexts": st.context_summaries(),
--                        "loaded_senses": st.senses.keys().collect::<Vec<_>>(),
 +                        // Identity that networked steering clients must echo back on every write.
 +                        "worker_id": worker_id,
 +                        "model_id": config.model_id,
@@ -1160,20 +1535,89 @@ index 8aae1d1..419865c 100644
 +                            .steering_context()
 +                            .and_then(|ptr| st.contexts.get(&ptr))
 +                            .and_then(|tracker| tracker.ambient_upload_revision),
-+                        "loaded_senses": st
-+                            .sense_summaries()
-+                            .iter()
-+                            .map(|sense| serde_json::json!({
-+                                "name": sense.name,
-+                                "il_start": sense.recommended_il_start,
-+                                "il_end": sense.recommended_il_end,
-+                            }))
-+                            .collect::<Vec<_>>(),
-+                        "loaded_sense_names": st.senses.keys().collect::<Vec<_>>(),
++                        // What the inference hook did about the requested blend, so a steering
++                        // client can tell pending from applied, unchanged, and refused.
++                        "upload_state": st
++                            .steering_context()
++                            .and_then(|ptr| st.contexts.get(&ptr))
++                            .map(|tracker| tracker.upload_state.as_str()),
++                        "upload_failures": st
++                            .steering_context()
++                            .and_then(|ptr| st.contexts.get(&ptr))
++                            .map(|tracker| tracker.upload_failures)
++                            .unwrap_or(0),
+                         "loaded_senses": st.senses.keys().collect::<Vec<_>>(),
                          "sense_details": st.sense_summaries(),
                          "ambient": st.ambient,
-                         "active_impulses": st.active_impulses,
-@@ -660,51 +922,10 @@ fn handle_api_request(
+@@ -509,15 +810,21 @@ fn handle_api_request(
+                     cfg.il_start,
+                     cfg.il_end,
+                 ) {
+-                    Ok(msg) => (
+-                        200,
+-                        serde_json::json!({
+-                            "ok": true,
+-                            "worker_pid": my_pid,
+-                            "message": msg
+-                        })
+-                        .to_string(),
+-                    ),
++                    Ok(msg) => {
++                        // A new or replaced vector changes the blend every cached buffer was built
++                        // from, so clients holding the previous revision must re-read.
++                        st.invalidate_steering();
++                        (
++                            200,
++                            serde_json::json!({
++                                "ok": true,
++                                "worker_pid": my_pid,
++                                "message": msg,
++                                "ambient_revision": st.ambient_revision,
++                            })
++                            .to_string(),
++                        )
++                    }
+                     Err(err) => (
+                         400,
+                         serde_json::json!({"ok": false, "error": err}).to_string(),
+@@ -543,11 +850,15 @@ fn handle_api_request(
+                             res.loaded.len(),
+                             res.dir
+                         );
++                        if !res.loaded.is_empty() {
++                            st.invalidate_steering();
++                        }
+                         (
+                             200,
+                             serde_json::json!({
+                                 "ok": true,
+                                 "worker_pid": my_pid,
++                                "ambient_revision": st.ambient_revision,
+                                 "dir": res.dir,
+                                 "loaded": res.loaded,
+                                 "skipped": res.skipped,
+@@ -575,10 +886,18 @@ fn handle_api_request(
+             Ok(cfg) => match STATE.lock() {
+                 Ok(mut st) => {
+                     let removed = st.unload_sense(&cfg.name);
++                    if removed {
++                        st.invalidate_steering();
++                    }
+                     (
+                         200,
+-                        serde_json::json!({"ok": true, "removed": removed, "name": cfg.name})
+-                            .to_string(),
++                        serde_json::json!({
++                            "ok": true,
++                            "removed": removed,
++                            "name": cfg.name,
++                            "ambient_revision": st.ambient_revision,
++                        })
++                        .to_string(),
+                     )
+                 }
+                 Err(_) => (
+@@ -660,54 +979,21 @@ fn handle_api_request(
              ),
          },
          (Method::Post, "/ambient") => match serde_json::from_str::<AmbientReq>(body) {
@@ -1228,7 +1672,43 @@ index 8aae1d1..419865c 100644
          (Method::Post, "/config") => match serde_json::from_str::<ConfigReq>(body) {
              Ok(cfg) => match STATE.lock() {
                  Ok(mut st) => {
-@@ -758,6 +979,7 @@ fn handle_api_request(
++                    let before = (
++                        st.il_start,
++                        st.il_end,
++                        st.update_interval,
++                        st.cvec_mode,
++                        st.decode_only,
++                        st.keep_warm,
++                    );
+                     if let Some(s) = cfg.il_start {
+                         st.il_start = if s <= 0 { None } else { Some(s) };
+                     }
+@@ -726,11 +1012,24 @@ fn handle_api_request(
+                     if let Some(kw) = cfg.keep_warm {
+                         st.keep_warm = kw;
+                     }
++                    if before
++                        != (
++                            st.il_start,
++                            st.il_end,
++                            st.update_interval,
++                            st.cvec_mode,
++                            st.decode_only,
++                            st.keep_warm,
++                        )
++                    {
++                        st.invalidate_steering();
++                    }
+                     let (eff_s, eff_e) = st.effective_layer_bounds();
+                     (
+                         200,
+                         serde_json::json!({
+                             "ok": true,
++                            "ambient_revision": st.ambient_revision,
+                             "il_start": eff_s,
+                             "il_end": eff_e,
+                             "update_interval": st.update_interval,
+@@ -758,6 +1057,7 @@ fn handle_api_request(
                      st.active_impulses.clear();
                      if !opts.impulses_only {
                          st.ambient.clear();
@@ -1236,7 +1716,7 @@ index 8aae1d1..419865c 100644
                      }
                      if opts.hard {
                          st.hard_clear_requested = true;
-@@ -784,6 +1006,60 @@ fn handle_api_request(
+@@ -784,6 +1084,60 @@ fn handle_api_request(
      }
  }
  
@@ -1297,7 +1777,7 @@ index 8aae1d1..419865c 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -810,6 +1086,227 @@ mod tests {
+@@ -810,13 +1164,255 @@ mod tests {
          assert!(parse_bind_host("not-an-ip").is_err());
      }
  
@@ -1410,6 +1890,9 @@ index 8aae1d1..419865c 100644
 +        assert_eq!(http(port, "GET", "/status", None, None).0, 401);
 +        assert_eq!(http(port, "GET", "/status", Some("Bearer wrong-token"), None).0, 401);
 +        assert_eq!(http(port, "POST", "/ambient", None, Some("{}")).0, 401);
++        let oversized = "x".repeat(70 * 1024);
++        let (status, _) = http(port, "POST", "/ambient", Some(&bearer), Some(&oversized));
++        assert_eq!(status, 413, "an oversized body must be refused, not buffered");
 +        assert_eq!(http(port, "GET", "/telemetry/stream", None, None).0, 401);
 +        assert_eq!(http(port, "OPTIONS", "/status", None, None).0, 204);
 +
@@ -1438,6 +1921,24 @@ index 8aae1d1..419865c 100644
 +        assert_eq!(loopback_rebind.0, 200, "{loopback_rebind:?}");
 +        assert!(http(port, "POST", "/load", Some(&bearer), Some("{}")).0 != 401);
 +        assert_eq!(http(port, "GET", "/nope", Some(&bearer), None).0, 404);
++    }
++
++    #[test]
++    fn an_authenticated_listener_holds_its_configured_port() {
++        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = probe.local_addr().unwrap().port();
++
++        // The probe holds the port, so a listener that must keep its configured port fails loudly
++        // instead of silently moving to one a steering client never configured.
++        let refused = bind_http_server(IpAddr::V4(Ipv4Addr::LOCALHOST), port, &None, false);
++        assert!(refused.is_err(), "a busy port must be refused, not skipped");
++
++        // Unauthenticated localhost listeners still scan upward, which is how several injected
++        // Router Mode workers share a base port.
++        let scanned = bind_http_server(IpAddr::V4(Ipv4Addr::LOCALHOST), port, &None, true)
++            .expect("scanning should find the next free port");
++        assert!(scanned.1.port() > port);
++        drop(scanned.0);
 +    }
 +
 +    #[test]
@@ -1525,3 +2026,20 @@ index 8aae1d1..419865c 100644
      /*#[test]
      fn rebinds_localhost_to_all_interfaces_on_same_port() {
          let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+         let port = probe.local_addr().unwrap().port();
+         drop(probe);
+ 
+-        let (srv, addr) = bind_http_server(IpAddr::V4(Ipv4Addr::LOCALHOST), port).unwrap();
++        let (srv, addr) = bind_http_server(IpAddr::V4(Ipv4Addr::LOCALHOST), port, &None, true).unwrap();
+         assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+         let bound_port = addr.port();
+         srv.unblock();
+@@ -825,7 +1421,7 @@ mod tests {
+         let mut ok = false;
+         for _ in 0..10 {
+             if let Ok((srv2, addr2)) =
+-                bind_http_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bound_port)
++                bind_http_server(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bound_port, &None, true)
+             {
+                 assert_eq!(addr2.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                 assert_eq!(addr2.port(), bound_port);

@@ -1,38 +1,42 @@
-"""Check GGUF compatibility locally and optionally smoke-test the configured model."""
+"""Check the vectors an engine profile resolves; verify a manifest or smoke-test live."""
 
 import argparse
 import asyncio
-import re
+import os
 from pathlib import Path
 
 import httpx
-from gguf import GGUFReader
 
 from studio.catalog import AXES, BASALT_AXES
+from studio.config import load_profiles
+from studio.layouts import (
+    check_layouts,
+    check_manifest,
+    emit_manifest,
+    inspect_layout,
+    resolved_paths,
+)
 from studio.main import Settings, Update, build_studio
 
 
-def check_files(directory):
-    layouts = set()
-    for axis in AXES:
-        for part in ("debias", axis.left, axis.right):
-            path = Path(axis.path(directory, part))
-            widths = set()
-            layers = set()
-            for tensor in GGUFReader(path).tensors:
-                match = re.fullmatch(r"direction\.([1-9][0-9]*)", tensor.name)
-                if not match or len(tensor.shape) != 1 or tensor.tensor_type.name != "F32":
-                    raise ValueError(f"Invalid direction tensor {tensor.name} in {path.name}")
-                widths.add(int(tensor.shape[0]))
-                layers.add(int(match.group(1)))
-            if len(widths) != 1 or not layers:
-                raise ValueError(f"Inconsistent direction tensors in {path.name}")
-            # ik_llama.cpp zero-fills sparse layers through the highest index.
-            layouts.add((widths.pop(), max(layers)))
-    if len(layouts) != 1:
-        raise ValueError(f"These vectors would load into unequal dense layouts: {sorted(layouts)}")
-    width, layers = layouts.pop()
-    print(f"All {len(AXES) * 3} vectors have a compatible dense layout of {width} × {layers}.")
+def check_files(settings):
+    """Verify the vector set this profile resolves, ``vector_overrides`` included.
+
+    Every file ik_llama.cpp would load must be readable here, and the whole set must
+    share one dense F32 layout, because the engine zero-fills sparse layers through the
+    highest layer index of each file it loads together.
+    """
+    entries = list(resolved_paths(settings))
+    layouts = {}
+    for _, _, path in entries:
+        if path in layouts:
+            continue
+        if not Path(path).is_file():
+            raise ValueError(f"Missing vector file {path}.")
+        layouts[path] = inspect_layout(path)
+    width, layers = check_layouts(layouts)
+    print(f"All {len(entries)} vectors have a compatible dense layout of {width} × {layers}.")
+    return width, layers
 
 
 async def smoke_test(settings):
@@ -103,14 +107,43 @@ async def smoke_test(settings):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", help="Engine profile to verify; default_profile by default.")
+    parser.add_argument("--profiles-file", type=Path,
+                        help="Profiles file to read. Defaults to STUDIO_PROFILES_FILE.")
     parser.add_argument("--live", action="store_true", help="Start the model and temporarily change global steering.")
+    parser.add_argument("--emit-manifest", type=Path, metavar="PATH",
+                        help="On the engine host: record every resolved vector layout in PATH.")
+    parser.add_argument("--check-manifest", type=Path, metavar="PATH",
+                        help="Verify this profile against a manifest emitted on the engine host.")
     args = parser.parse_args()
-    settings = Settings.from_env()
-    if settings.canonical_backend == "ik_llama":
-        if not args.live or settings.check_local_vectors:
-            check_files(settings.directory)
-    elif not args.live:
-        parser.error("Use --live to verify the Basalt registry and steering.")
+    if args.emit_manifest and args.check_manifest:
+        parser.error("Use --emit-manifest on the engine host or --check-manifest in Studio.")
+
+    path = args.profiles_file or os.getenv("STUDIO_PROFILES_FILE") or None
+    profiles, default_id = load_profiles(Settings.from_env(), Path(path) if path else None)
+    profile_id = args.profile or default_id
+    if profile_id not in profiles:
+        parser.error(f"Unknown profile {profile_id}. Choose one of: {', '.join(profiles)}.")
+    settings = profiles[profile_id].settings
+    if path:
+        print(f"Profile {profile_id}: {settings.model} on {settings.canonical_backend}")
+
+    if settings.canonical_backend != "ik_llama":
+        if args.emit_manifest or args.check_manifest:
+            parser.error("Vector manifests describe ik_llama.cpp files.")
+        if not args.live:
+            parser.error("Use --live to verify the Basalt registry and steering.")
+    elif args.emit_manifest:
+        manifest = emit_manifest(args.emit_manifest, settings, profile_id=profile_id)
+        unreadable = [entry for entry in manifest["vectors"] if entry["error"]]
+        print(f"Wrote {len(manifest['vectors'])} vector entries to {args.emit_manifest}.")
+        if unreadable:
+            print(f"WARNING: {len(unreadable)} paths were not readable here, so Studio cannot "
+                  "verify them: " + ", ".join(entry["path"] for entry in unreadable))
+    elif args.check_manifest:
+        check_manifest(args.check_manifest, settings, profile_id=profile_id)
+    elif not args.live or settings.check_local_vectors:
+        check_files(settings)
     if args.live:
         asyncio.run(smoke_test(settings))
 

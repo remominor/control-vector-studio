@@ -46,6 +46,7 @@ steering_token_env = "TEST_BRIDGE_TOKEN"
         revision = 0
         uploaded = None
         fail_sense = None
+        upload_state = None
         ambient = {"Other": 0.65}
         vectors = {}
 
@@ -74,8 +75,10 @@ steering_token_env = "TEST_BRIDGE_TOKEN"
                     "model_id": "orthia",
                     "ambient": self.ambient, "ambient_revision": self.revision,
                     "uploaded_revision": self.uploaded, "last_cvec_rc": 0,
-                    "loaded_senses": [{"name": name, "il_start": 18, "il_end": 26}
+                    "loaded_senses": ["Warmth", "Calm", "Other"],
+                    "sense_details": [{"name": name, "il_start": 18, "il_end": 26}
                                       for name in ["Warmth", "Calm", "Other"]],
+                    "upload_state": self.upload_state,
                 })
             assert request.url.path == "/ambient"
             body = json.loads(request.content)
@@ -221,3 +224,53 @@ steering_token_env = "TEST_BRIDGE_TOKEN"
 
     with pytest.raises(ValueError, match="http:// or https://"):
         load("ssh -V orthia.example.lan")
+
+
+def test_orthia_adopt_takes_ownership_of_steering_set_elsewhere(deployment):
+    client, upstream, _ = deployment
+    path = "/api/profiles/sensorybridge"
+    state = client.get(path + "/state").json()
+    external = next(axis for axis in state["axes"] if axis["key"] == "Other")
+    assert external["read_only"] and state["strengths"]["Other"] == 65
+    assert state["reset_strengths"]["Other"] == 65, "Reset must not clear what Studio did not set"
+
+    refused = client.put(path + "/steering", json={
+        "revision": state["revision"], "strengths": state["strengths"] | {"Other": 0},
+    })
+    assert refused.status_code == 409
+
+    assert client.post(path + "/adopt", json={"revision": state["revision"]}).status_code == 403
+    adopted = client.post(path + "/adopt", json={"revision": state["revision"]},
+                          headers={"X-Studio-Action": "adopt"}).json()
+    assert not next(axis for axis in adopted["axes"] if axis["key"] == "Other")["read_only"]
+    assert adopted["reset_strengths"]["Other"] == 0 and upstream.ambient == {"Other": 0.65}
+    assert "outside it" in adopted["message"] and "Reset clears" in adopted["message"]
+
+    cleared = client.put(path + "/steering", json={
+        "revision": adopted["revision"], "strengths": adopted["strengths"] | {"Other": 0},
+    })
+    assert cleared.is_success and upstream.ambient == {}
+
+
+def test_orthia_separates_a_refused_upload_from_one_still_waiting(deployment):
+    client, upstream, _ = deployment
+    path = "/api/profiles/sensorybridge"
+    baseline = client.get(path + "/state").json()
+    upstream.upload_state = "pending"
+    upstream.revision += 1
+    waiting = client.get(path + "/state").json()["evidence"]
+    assert "Waiting" in waiting
+
+    upstream.upload_state = "failed"
+    assert "refused" in client.get(path + "/state").json()["evidence"]
+
+    upstream.upload_state = "unchanged"
+    assert "already holds" in client.get(path + "/state").json()["evidence"]
+
+    # An older listener reports no state at all; the revision comparison still has to work.
+    upstream.upload_state = None
+    upstream.uploaded = upstream.revision
+    assert "confirmed the vector upload" in client.get(path + "/state").json()["evidence"]
+    assert client.put(path + "/steering", json={
+        "revision": baseline["revision"], "strengths": baseline["strengths"],
+    }).status_code == 409

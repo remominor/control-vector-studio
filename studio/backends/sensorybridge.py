@@ -17,13 +17,16 @@ class BridgeStatus(BaseModel):
     worker_id: str
     model_id: str
     context: str | None
-    loaded_senses: list[Sense]
+    loaded_senses: list[str]
+    sense_details: list[Sense]
     ambient: dict[str, FiniteFloat]
     ambient_revision: StrictInt
     uploaded_revision: StrictInt | None
     last_cvec_rc: StrictInt | None
+    # pending, applied, unchanged, or failed on the patched listener; absent on an older one.
+    upload_state: str | None = None
 
-    @field_validator("loaded_senses")
+    @field_validator("sense_details")
     @classmethod
     def unique_senses(cls, senses):
         if len({sense.name for sense in senses}) != len(senses) or any(not sense.name for sense in senses):
@@ -79,7 +82,7 @@ class SensoryBridge(Backend):
         evidence = None
         if data is not None and data.context is not None:
             self.shared.reconcile(data)
-            for sense in data.loaded_senses:
+            for sense in data.sense_details:
                 value = data.ambient.get(sense.name, 0)
                 strength = round(value * 100)
                 external = bool(value) and sense.name not in managed
@@ -91,8 +94,10 @@ class SensoryBridge(Backend):
                 })
                 strengths[sense.name] = strength
                 reset[sense.name] = strength if external else 0
-            if data.last_cvec_rc not in (0, None):
-                evidence = "The last control-vector upload failed."
+            if data.upload_state == "failed" or data.last_cvec_rc not in (0, None):
+                evidence = "The inference hook refused the upload. It retries with a backoff."
+            elif data.upload_state == "unchanged":
+                evidence = "The inference hook already holds the requested vector mix."
             elif data.uploaded_revision == data.ambient_revision:
                 evidence = "The inference hook confirmed the vector upload."
             elif data.ambient_revision or data.ambient:
@@ -100,8 +105,8 @@ class SensoryBridge(Backend):
 
         fingerprint = (
             status,
-            None if data is None else (data.identity, data.ambient_revision, tuple(sorted(data.ambient.items())), tuple(
-                (sense.name, sense.il_start, sense.il_end) for sense in data.loaded_senses
+            None if data is None else (data.identity, data.ambient_revision, data.upload_state, tuple(sorted(data.ambient.items())), tuple(
+                (sense.name, sense.il_start, sense.il_end) for sense in data.sense_details
             )),
             self.shared.uncertain,
         )
@@ -115,6 +120,38 @@ class SensoryBridge(Backend):
             "revision": self.revision, "conflict": False, "multi_axis": True,
             "uncertain": self.shared.uncertain, "message": message,
         }
+
+    async def adopt(self, revision: str):
+        """Claim ownership of ambient settings that were set outside Studio.
+
+        Nothing is written to the engine. Adoption only lifts the read-only guard, so the operator
+        can edit these senses or clear them with Reset; Studio keeps refusing to overwrite a setting
+        it does not own until this is done deliberately.
+        """
+        if self.shared.uncertain:
+            raise HTTPException(409, "Refresh to reconcile the previous update.")
+        if await self.model_status() != "loaded":
+            self.snapshot("unloaded")
+            raise HTTPException(409, "Orthia is no longer loaded. Connect before adopting steering.")
+        data = await self.inventory()
+        current = self.snapshot("loaded" if data.context else "available", data)
+        if not data.context or current["revision"] != revision:
+            raise HTTPException(409, "The worker or steering changed. Refresh and try again.")
+        strengths = current["strengths"]
+        adopted = {
+            name: strength for name, strength in strengths.items()
+            if strength and name not in self.shared.managed
+        }
+        self.shared.managed.update(adopted)
+        self.observed = None
+        refreshed = await self.inventory()
+        if refreshed.identity != data.identity:
+            raise HTTPException(409, "The worker changed. Refresh and try again.")
+        label = "setting" if len(adopted) == 1 else "settings"
+        return self.snapshot(
+            "loaded", refreshed,
+            f"Studio now manages {len(adopted)} ambient {label} set outside it. Reset clears them.",
+        )
 
     async def warm_up(self):
         await self.request("POST", "/v1/chat/completions", json={

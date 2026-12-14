@@ -1,5 +1,5 @@
 const elements = Object.fromEntries(
-  ["axes", "connection", "model", "backend", "profile", "profile-label", "evidence", "mode", "reset", "connect", "refresh", "count", "confirmed", "feedback"]
+  ["axes", "connection", "model", "backend", "profile", "profile-label", "evidence", "mode", "reset", "adopt-steering", "connect", "refresh", "count", "confirmed", "feedback"]
     .map(id => [id, document.getElementById(id)])
 );
 const rows = new Map();
@@ -140,6 +140,10 @@ function render() {
   elements.reset.disabled = !editable || !Object.keys(draft).some(
     key => draft[key] !== reset[key] || state.strengths[key] !== reset[key]
   );
+
+  const external = (state?.axes ?? []).filter(axis => axis.read_only && state.strengths[axis.key]);
+  elements["adopt-steering"].hidden = state?.status !== "loaded" || external.length === 0;
+  elements["adopt-steering"].disabled = busy || pending || !editable;
 
   const active = [];
   for (const axis of state?.axes ?? []) {
@@ -316,6 +320,30 @@ async function flush() {
 
 elements.refresh.addEventListener("click", () => refresh());
 elements.connect.addEventListener("click", () => refresh(true));
+elements["adopt-steering"].addEventListener("click", async () => {
+  if (busy || sending) return;
+  const external = state.axes.filter(axis => axis.read_only && state.strengths[axis.key]);
+  const names = external.map(axis => `${axis.label} ${state.strengths[axis.key]}%`).join(", ");
+  if (!window.confirm(
+    `Take over the steering set outside Studio (${names})? Studio will then be able to change or reset these values.`
+  )) return;
+  busy = true;
+  error = "";
+  render();
+  try {
+    adopt(await request(api("adopt"), {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Studio-Action": "adopt"},
+      body: JSON.stringify({revision: state.revision}),
+    }), true);
+  } catch (failure) {
+    error = failure.message;
+  } finally {
+    busy = false;
+    render();
+  }
+});
+
 elements.reset.addEventListener("click", () => {
   draft = state.reset_strengths ? {...state.reset_strengths}
     : Object.fromEntries(Object.keys(draft).map(key => [key, 0]));

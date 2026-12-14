@@ -7,6 +7,35 @@ permissions:
   packages: write
 
 jobs:
+  # Studio talks to a patched SensoryBridge listener. The patch lives in this repository, so the
+  # pinned upstream revision has to compile and pass its own tests against it here, not only on a
+  # developer machine.
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned SensoryBridge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SammCheese/llamacpp-sensorybridge
+          ref: dc7ea14b73bad1851751ffe74fc354148fca02c6
+          path: sensorybridge
+          persist-credentials: false
+      - name: Apply the shipped patch
+        run: |
+          cd sensorybridge
+          git apply --check -p1 ../deploy/sensorybridge-lan.patch
+          git apply -p1 ../deploy/sensorybridge-lan.patch
+      - name: Test the patched listener
+        run: cargo test --locked --manifest-path sensorybridge/Cargo.toml --workspace
+      - name: Build the patched payload
+        run: |
+          cargo build --locked --release --manifest-path sensorybridge/Cargo.toml -p sensory_payload
+          ls -l sensorybridge/target/release/libsensory_payload.so
+
   image:
     runs-on: ubuntu-latest
     steps:

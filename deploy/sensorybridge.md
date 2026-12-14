@@ -18,6 +18,11 @@ cargo test --locked --workspace
 cargo build --locked --release -p sensory_payload
 ```
 
+GitHub Actions does this on every push to this repository, in the `bridge` job of
+[image.yml](../.github/workflows/image.yml), so the patch cannot drift from the pinned revision without
+a red check. An authenticated listener binds exactly the port it was configured with rather than moving
+to the next free one, and refuses request bodies over 64 KiB.
+
 ## Configure the Orthia worker
 
 Keep the production configuration in place until an isolated worker passes your tests.
@@ -96,22 +101,53 @@ curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.50:7777/status        
 curl -s -H "Authorization: Bearer $(cat /etc/sensory/token)" http://192.168.1.50:7777/status    # 200
 ```
 
-The authenticated `GET /status` reports `worker_id`, `model_id`, `context`, `ambient_revision`, and
-`uploaded_revision`. Studio sends the first three plus the revision it last read on every ambient
-write; the listener answers `409` when any of them no longer matches, so a write queued for a replaced
-worker cannot land on the new one. `ambient_revision` advances on every accepted ambient write and on
-`POST /clear`, and `uploaded_revision` is the revision the inference hook actually applied — which is
-what Studio shows as "the inference hook confirmed the vector upload".
+The authenticated `GET /status` reports `worker_id`, `model_id`, `context`, `ambient_revision`,
+`uploaded_revision`, `sense_details`, and `upload_state`. Studio sends the first three plus the revision
+it last read on every ambient write; the listener answers `409` when any of them no longer matches, so a
+write queued for a replaced worker cannot land on the new one. `ambient_revision` advances on every
+accepted ambient write, on `POST /clear`, and when the inventory or the effective layer, mode, throttle
+or decode-only settings change — a sense loaded in another window invalidates the blend the worker was
+holding, and Studio re-reads it instead of waiting for a confirmation that never comes.
+
+`upload_state` is what the inference hook actually did about the blend, and it is the field that
+separates "Studio stored the value" from "Orthia is steering":
+
+| `upload_state` | Studio says | what to do |
+| --- | --- | --- |
+| `pending` | waiting for an inference upload | generate something; the hook uploads on the next decode step |
+| `applied` | the inference hook confirmed the vector upload | nothing |
+| `unchanged` | the hook already holds the requested mix | nothing; the revision is satisfied without an upload |
+| `failed` | the hook refused the upload, and will retry | check `last_cvec_rc` and the worker log |
+
+A refusal is not terminal: the worker drops the cached blend and retries with a backoff that doubles per
+consecutive failure and stops growing at 1024 steps. If a worker keeps refusing, the cause is in the
+worker, not in the listener.
 
 `POST /rebind` to a non-loopback address is refused with `403`. That is deliberate: bind with
 `SENSORY_HOST` instead of letting a network client widen the listener's reach. `SENSORY_ALLOW_REBIND=1`
 restores the old behavior if you want it. Rebinding on localhost is unchanged.
 
+## Steering someone else set
+
+Another client — the `injector` CLI, a script, a second Studio — can set ambient strength on the same
+worker. Studio shows those axes as read-only and refuses to overwrite them, because silently writing
+over a value it did not set is how a shared worker becomes unreadable. To take them back, press
+**Take over steering**; Studio claims ownership of the current values without writing anything to the
+engine, so the axes become editable and **Reset all** clears them. Confirm before doing this on a
+worker someone else is driving.
+
+Adoption is per Studio process and does not survive a restart, which is the safe direction: after a
+restart those axes go read-only again until you claim them deliberately.
+
+An authenticated client can still reach `POST /load`, `/clear`, `/pulse` and `/config` with the token.
+The token authenticates the whole listener; it does not scope what each client may do. Keep the token
+on the Studio host and the workstation, not in a browser.
+
 ## What is not exposed
 
-The bridge acknowledges a setting before the model can upload it. Studio marks an upload confirmed
-after a successful adapter call for that ambient revision. Behavioral evaluation still needs output
-comparisons, especially with MTP and prompt-cache reuse.
+Behavioral evaluation still needs output comparisons, especially with MTP and prompt-cache reuse: the
+worker can accept a control vector and still not visibly change what it writes, and a speculative
+multi-token batch never satisfies a revision.
 
 Pulse controls and telemetry remain outside the Studio-facing feature set; the release uses
 `GET /status` and `POST /ambient` only. `SENSORY_CORS_ALLOW_ORIGIN` stays unset unless a browser page
