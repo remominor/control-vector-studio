@@ -1,10 +1,12 @@
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+
+from studio.catalog import AXES
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,7 @@ class Settings:
     basalt_directory: Path = Path("/mnt/storage/models/qwen4-35b-a3b/vectors")
     check_local_vectors: bool = True
     basalt_registry_capacity: int = 32
+    vector_overrides: dict[str, Path] = field(default_factory=dict)
 
     @property
     def canonical_backend(self):
@@ -74,6 +77,7 @@ class ProfileConfig(BaseModel):
     steering_url: str | None = None
     steering_token_env: str | None = None
     steering_ca_file: Path | None = None
+    vector_overrides: dict[str, Path] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_backend(self):
@@ -85,6 +89,12 @@ class ProfileConfig(BaseModel):
             raise ValueError("A llama-swap model name is required.")
         if self.vector_directory is not None and not self.vector_directory.is_absolute():
             raise ValueError("Vector directories must be absolute engine-host paths.")
+        if self.vector_overrides:
+            valid = {f"{axis.key}.{part.lower()}" for axis in AXES for part in ("debias", axis.left, axis.right)}
+            if self.backend != "ik_llama" or self.vector_overrides.keys() - valid:
+                raise ValueError("Overrides must name an ik_llama catalog axis and direction.")
+            if any(not path.is_absolute() for path in self.vector_overrides.values()):
+                raise ValueError("Vector overrides must be absolute engine-host paths.")
         if self.backend == "sensorybridge":
             if not self.steering_url or not self.steering_url.startswith("https://"):
                 raise ValueError("SensoryBridge profiles require an HTTPS steering_url.")
@@ -149,6 +159,7 @@ def load_profiles(settings, path=None):
             check_local_vectors=cfg.check_local_vectors,
             multi_axis=cfg.multi_axis if cfg.multi_axis is not None else cfg.backend != "ik_llama",
             basalt_registry_capacity=cfg.registry_capacity,
+            vector_overrides=cfg.vector_overrides,
         )
         steering_url = cfg.steering_url.rstrip("/") if cfg.steering_url else None
         targets = [("inference", url, cfg.model)]

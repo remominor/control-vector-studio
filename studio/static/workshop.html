@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Vector Workshop</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/workshop.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner"><span class="brand-name">Control Vector Studio</span><a href="/">Model steering</a></div>
+  </header>
+  <main class="shell workshop">
+    <h1>Vector Workshop</h1>
+    <section class="panel workshop-panel">
+      <form id="inspect">
+        <label>Control-vector GGUF <input type="file" id="source" accept=".gguf" required></label>
+        <button class="primary">Inspect file</button>
+      </form>
+      <p id="workshop-message" class="feedback" role="status" aria-live="polite"></p>
+    </section>
+    <section id="inspection" class="panel workshop-panel" hidden>
+      <h2>GGUF inspection</h2>
+      <dl id="metadata"></dl>
+      <table>
+        <caption>Stored direction tensors</caption>
+        <thead><tr><th scope="col">Layer</th><th scope="col">Width</th><th scope="col">Type</th><th scope="col">L2 norm</th></tr></thead>
+        <tbody id="layers"></tbody>
+      </table>
+      <form id="mask">
+        <label>First layer <input id="start" type="number" min="1" step="1" required></label>
+        <label>Last layer <input id="end" type="number" min="1" step="1" required></label>
+        <button id="export" class="primary">Export masked GGUF</button>
+      </form>
+      <p id="mask-messages" class="feedback" role="status"></p>
+      <p id="transfer" hidden><a id="download">Download masked GGUF</a>. Copy it to the inference host and configure its engine-side path.</p>
+    </section>
+  </main>
+</body>
+</html>

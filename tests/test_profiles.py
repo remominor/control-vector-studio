@@ -171,3 +171,25 @@ def test_orthia_explicit_connect_and_worker_replacement(deployment):
     })
     assert reply.status_code == 409
     assert ("POST", "/ambient") not in upstream.calls
+
+
+def test_profile_vector_override_uses_the_transferred_engine_path(tmp_path):
+    from studio.config import load_profiles
+    from studio.main import build_studio
+
+    path = tmp_path / "profiles.toml"
+    path.write_text("""
+[profiles.workshop]
+backend = "ik_llama"
+model = "engine"
+
+[profiles.workshop.vector_overrides]
+"language.simple" = "/engine/derived/simple-layers-18-26.gguf"
+""")
+    profiles, default = load_profiles(Settings(), path)
+    assert default == "workshop"
+    assert profiles[default].settings.vector_overrides["language.simple"].is_absolute()
+    assert profiles[default].settings.canonical_backend == "ik_llama"
+    adapter = build_studio(profiles[default].settings, None)
+    assert adapter.paths["language"]["Simple"] == "/engine/derived/simple-layers-18-26.gguf"
+    assert adapter.paths["language"]["Ornate"].endswith("/gemma-4-31B-it-language__ornate.gguf")

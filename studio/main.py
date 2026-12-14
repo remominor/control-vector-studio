@@ -16,6 +16,7 @@ from studio.backends.base import Update, UpstreamError
 from studio.backends.basalt import BasaltStudio
 from studio.backends.ik_llama import Studio
 from studio.config import Settings, load_profiles
+from studio.workshop import workshop_router
 
 
 class SavePreset(BaseModel):
@@ -57,6 +58,9 @@ def build_studio(settings, client):
 
 
 STATIC = Path(__file__).with_name("static")
+PROFILE_PATH = {"parameters": [{
+    "name": "profile_id", "in": "path", "required": True, "schema": {"type": "string"},
+}]}
 
 
 def target_locks(profiles):
@@ -136,6 +140,11 @@ def create_app(settings=None, transport=None, preset_path=None, *, profiles_path
     app = FastAPI(title="Control Vector Studio", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", *settings.allowed_hosts])
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.include_router(workshop_router(state_home / "workshop"))
+
+    @app.get("/workshop", include_in_schema=False)
+    async def workshop():
+        return FileResponse(STATIC / "workshop.html")
 
     @app.get("/", include_in_schema=False)
     async def home():
@@ -159,7 +168,7 @@ def create_app(settings=None, transport=None, preset_path=None, *, profiles_path
             ],
         }
 
-    @app.get("/api/profiles/{profile_id}/availability")
+    @app.get("/api/profiles/{profile_id}/availability", openapi_extra=PROFILE_PATH)
     async def get_availability(request: Request, response: Response):
         profile_id, studio = selected(request)
         response.headers["Cache-Control"] = "no-store"
@@ -181,19 +190,19 @@ def create_app(settings=None, transport=None, preset_path=None, *, profiles_path
             return {**result, "profile_id": profile_id}
 
     @app.get("/api/state")
-    @app.get("/api/profiles/{profile_id}/state")
+    @app.get("/api/profiles/{profile_id}/state", openapi_extra=PROFILE_PATH)
     async def get_state(request: Request, response: Response):
         return await read(request, response)
 
     @app.post("/api/connect")
-    @app.post("/api/profiles/{profile_id}/connect")
+    @app.post("/api/profiles/{profile_id}/connect", openapi_extra=PROFILE_PATH)
     async def connect(request: Request, response: Response):
         if request.headers.get("x-studio-action") != "connect":
             raise HTTPException(403, "Use the studio to connect.")
         return await read(request, response, connect=True)
 
     @app.put("/api/steering")
-    @app.put("/api/profiles/{profile_id}/steering")
+    @app.put("/api/profiles/{profile_id}/steering", openapi_extra=PROFILE_PATH)
     async def steer(update: Update, request: Request):
         profile_id, studio = selected(request)
         async with studio.lock:
@@ -203,14 +212,14 @@ def create_app(settings=None, transport=None, preset_path=None, *, profiles_path
                 raise HTTPException(502, str(exc)) from exc
 
     @app.get("/api/presets")
-    @app.get("/api/profiles/{profile_id}/presets")
+    @app.get("/api/profiles/{profile_id}/presets", openapi_extra=PROFILE_PATH)
     async def list_presets(request: Request, response: Response):
         profile_id, _ = selected(request)
         response.headers["Cache-Control"] = "no-store"
         return profile_presets(profile_id)
 
     @app.put("/api/presets/{slot}")
-    @app.put("/api/profiles/{profile_id}/presets/{slot}")
+    @app.put("/api/profiles/{profile_id}/presets/{slot}", openapi_extra=PROFILE_PATH)
     async def save_preset(request: Request, saved: SavePreset, slot: int = RoutePath(ge=1, le=4)):
         profile_id, studio = selected(request)
         async with studio.lock:

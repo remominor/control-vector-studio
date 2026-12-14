@@ -35,7 +35,12 @@ class Studio(Backend):
         self.axes = []
         self.paths = {}
         for axis in AXES:
-            paths = {part: axis.path(self.settings.directory, part) for part in ("debias", axis.left, axis.right)}
+            paths = {
+                part: str(self.settings.vector_overrides.get(
+                    f"{axis.key}.{part.lower()}", axis.path(self.settings.directory, part),
+                ))
+                for part in ("debias", axis.left, axis.right)
+            }
             self.paths[axis.key] = paths
             missing = []
             if self.settings.check_local_vectors:

@@ -72,3 +72,18 @@ The Studio API accepts integer percentage points in steps of five. Read the curr
 
 
 With profiles configured, use `GET /api/profiles` to list them. Use `/api/profiles/{id}/availability` for discovery without starting a model, then `POST /api/profiles/{id}/connect` with `X-Studio-Action: connect` to open the engine. The same prefix exposes `state`, `steering`, and `presets`. The old unscoped endpoints address the default profile.
+
+## Vector Workshop
+
+Open **Vector Workshop** to inspect a local control-vector GGUF and see its stored layers, embedding width, data types, and layer norms. The model hint and dimensions help you check the target. They cannot verify that the vector was trained for a particular checkpoint.
+
+Select an inclusive layer range to export a masked F32 or F16 vector. Studio preserves the tensor names and layout, zeros the directions outside the range, and records the source hash and mask bounds inside the export. Originals and exports are stored by hash in the Studio state volume.
+
+Download the export and copy it manually to the inference host. To use the export for an existing ik_llama direction in Studio, add its absolute engine-side path to that profile's overrides and restart Studio. For example:
+
+```toml
+[profiles.ik_llama.vector_overrides]
+"language.simple" = "/mnt/storage/models/gemma4/derived/simple-layers-18-26.gguf"
+```
+
+This changes the path for that direction in this profile. The source vector remains available on disk. Other profiles retain their own paths.
