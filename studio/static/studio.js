@@ -1,5 +1,5 @@
 const elements = Object.fromEntries(
-  ["axes", "connection", "model", "backend", "mode", "reset", "connect", "refresh", "count", "confirmed", "feedback"]
+  ["axes", "connection", "model", "backend", "profile", "profile-label", "evidence", "mode", "reset", "connect", "refresh", "count", "confirmed", "feedback"]
     .map(id => [id, document.getElementById(id)])
 );
 const rows = new Map();
@@ -14,6 +14,16 @@ const statusLabels = {
 };
 
 let state;
+let profileId;
+let entered = false;
+
+function api(path) {
+  return `/api/profiles/${encodeURIComponent(profileId)}/${path}`;
+}
+
+function backendLabel(name) {
+  return {basalt: "Basalt", sensorybridge: "SensoryBridge", ik_llama: "ik_llama.cpp", gemma: "ik_llama.cpp"}[name] ?? "";
+}
 let draft = {};
 let timer;
 let busy = false;
@@ -59,12 +69,19 @@ async function request(path, options) {
 function adopt(next, keepDraft = false) {
   state = next;
   if (!keepDraft) draft = {...next.strengths};
+  const keys = new Set(next.axes.map(axis => axis.key));
+  for (const [key, {row}] of rows) {
+    if (!keys.has(key)) {
+      row.remove();
+      rows.delete(key);
+    }
+  }
   for (const axis of next.axes) {
     if (rows.has(axis.key)) continue;
     const row = document.querySelector("#axis-template").content.firstElementChild.cloneNode(true);
     const input = row.querySelector("input");
     const output = row.querySelector("output");
-    input.id = `axis-${axis.key}`;
+    input.id = `axis-${encodeURIComponent(axis.key)}`;
     output.setAttribute("for", input.id);
     row.querySelector("label").htmlFor = input.id;
     row.querySelector("label").textContent = axis.label;
@@ -106,16 +123,23 @@ function render() {
   const editable = loaded && !busy && !state.conflict && !state.uncertain;
   const pending = sending || queued;
   elements.model.textContent = state?.model ?? "";
-  elements.backend.textContent = state ? (state.backend === "basalt" ? "Basalt" : "ik_llama.cpp") : "";
+  elements.backend.textContent = backendLabel(state?.backend);
+  elements["profile"].disabled = busy || pending;
   elements.connection.dataset.state = state?.status ?? "offline";
-  elements.connection.textContent = statusLabels[state?.status] ?? "Checking model";
+  elements.connection.textContent = !entered && state?.status === "loaded"
+    ? "Ready to connect" : statusLabels[state?.status] ?? "Checking model";
   elements.refresh.disabled = busy || pending;
-  elements.connect.hidden = !["unloaded", "available", "loading"].includes(state?.status);
+  elements.connect.hidden = !["unloaded", "available", "loading"].includes(state?.status)
+    && (entered || !["loaded", "unreachable"].includes(state?.status));
   elements.connect.disabled = busy || pending;
-  elements.mode.textContent = state?.multi_axis
-    ? "Choose a direction and strength on any axis."
-    : "One axis at a time until combined steering is verified.";
-  elements.reset.disabled = !editable || ![...Object.values(draft), ...Object.values(state.strengths)].some(Boolean);
+  elements.mode.textContent = state?.backend === "sensorybridge"
+    ? "Ambient strengths persist across generations."
+    : state?.multi_axis ? "Choose a direction and strength on any axis."
+      : "One axis at a time until combined steering is verified.";
+  const reset = state?.reset_strengths ?? Object.fromEntries(Object.keys(draft).map(key => [key, 0]));
+  elements.reset.disabled = !editable || !Object.keys(draft).some(
+    key => draft[key] !== reset[key] || state.strengths[key] !== reset[key]
+  );
 
   const active = [];
   for (const axis of state?.axes ?? []) {
@@ -123,14 +147,18 @@ function render() {
     const value = draft[axis.key];
     const direction = value < 0 ? axis.left : axis.right;
     const strength = Math.abs(value).toString() + "%";
+    input.min = axis.min ?? -100;
+    input.max = axis.max ?? 100;
     input.value = value;
-    input.disabled = !editable || axis.missing.length > 0;
+    input.disabled = !editable || axis.read_only || axis.missing.length > 0;
     input.setAttribute("aria-valuetext", value ? `${direction}, ${strength}` : "Off");
     output.textContent = value ? strength : "Off";
     row.dataset.side = value < 0 ? "left" : value > 0 ? "right" : "off";
     const missing = row.querySelector(".missing");
-    missing.hidden = axis.missing.length === 0;
-    missing.textContent = axis.missing.length ? `Vectors unavailable: ${axis.missing.join(", ")}` : "";
+    missing.hidden = !axis.read_only && !axis.layers && axis.missing.length === 0;
+    missing.textContent = axis.read_only ? "Managed outside Studio."
+      : axis.layers ? `Layers ${axis.layers.join("–")}`
+      : axis.missing.length ? `Vectors unavailable: ${axis.missing.join(", ")}` : "";
     if (state.strengths[axis.key]) active.push(axis);
   }
   elements.count.textContent = loaded && !state.conflict && !state.uncertain ? active.length : "—";
@@ -159,6 +187,8 @@ function render() {
     elements.confirmed.append(list);
   }
 
+  elements.evidence.hidden = !state?.evidence;
+  elements.evidence.textContent = state?.evidence ?? "";
   let message = error || state?.message || "";
   if (!message) {
     if (busy) message = "Checking llama-swap…";
@@ -185,7 +215,7 @@ async function savePreset(slot) {
   presetMessage = "";
   render();
   try {
-    presets = await request(`/api/presets/${slot}`, {
+    presets = await request(api(`presets/${slot}`), {
       method: "PUT",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({revision: state.revision}),
@@ -201,14 +231,16 @@ async function savePreset(slot) {
 
 function loadPreset(slot) {
   const saved = presets[slot];
-  draft = Object.fromEntries(state.axes.map(({key}) => [key, saved[key] ?? 0]));
+  draft = Object.fromEntries(state.axes.map(({key, read_only}) => [
+    key, read_only ? state.strengths[key] : saved[key] ?? 0,
+  ]));
   presetMessage = "";
   schedule(0);
 }
 
 async function refreshPresets() {
   try {
-    presets = await request("/api/presets");
+    presets = await request(api("presets"));
   } catch (failure) {
     presets = undefined;
     presetMessage = failure.message;
@@ -223,9 +255,14 @@ async function refresh(connect = false) {
   presetMessage = "";
   render();
   try {
-    adopt(connect
-      ? await request("/api/connect", {method: "POST", headers: {"X-Studio-Action": "connect"}})
-      : await request("/api/state"));
+    if (connect || entered) {
+      adopt(connect
+        ? await request(api("connect"), {method: "POST", headers: {"X-Studio-Action": "connect"}})
+        : await request(api("state")));
+      entered = state.status === "loaded";
+    } else {
+      adopt({...await request(api("availability")), axes: [], strengths: {}});
+    }
   } catch (failure) {
     error = failure.message;
     if (state) adopt({...state, status: "unreachable", strengths: Object.fromEntries(
@@ -253,7 +290,7 @@ async function flush() {
   const strengths = {...draft};
   render();
   try {
-    const next = await request("/api/steering", {
+    const next = await request(api("steering"), {
       method: "PUT",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({strengths, revision: state.revision}),
@@ -265,7 +302,7 @@ async function flush() {
     queued = false;
     clearTimeout(timer);
     try {
-      adopt(await request("/api/state"));
+      adopt(await request(api("state")));
     } catch {
       adopt({...state, uncertain: true});
     }
@@ -280,7 +317,34 @@ async function flush() {
 elements.refresh.addEventListener("click", () => refresh());
 elements.connect.addEventListener("click", () => refresh(true));
 elements.reset.addEventListener("click", () => {
-  for (const key of Object.keys(draft)) draft[key] = 0;
+  draft = state.reset_strengths ? {...state.reset_strengths}
+    : Object.fromEntries(Object.keys(draft).map(key => [key, 0]));
   schedule(0);
 });
-refresh();
+
+async function selectProfile(id) {
+  profileId = id;
+  entered = false;
+  state = undefined;
+  draft = {};
+  presets = undefined;
+  rows.clear();
+  groups.clear();
+  elements.axes.replaceChildren();
+  await refresh();
+}
+
+elements.profile.addEventListener("change", () => {
+  if (!busy && !sending && !queued) selectProfile(elements.profile.value);
+});
+
+try {
+  const config = await request("/api/profiles");
+  for (const {id, label} of config.profiles) elements.profile.add(new Option(label, id));
+  elements.profile.value = config.default_profile;
+  elements["profile-label"].hidden = config.profiles.length < 2;
+  await selectProfile(config.default_profile);
+} catch (failure) {
+  error = failure.message;
+  render();
+}

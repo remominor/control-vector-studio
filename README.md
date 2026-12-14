@@ -16,7 +16,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open `http://<unraid-lan-address>:8765`. The Studio UI grants steering control to clients that can reach it, so publish it only on your trusted LAN. Click **Connect** if the model is cold. That can start the model and swap out another one. **Refresh** reconciles the current steering, **Reset all** clears Studio-managed steering, and the four preset slots save or apply complete mixes.
+Open `http://<unraid-lan-address>:8765`. The Studio UI grants steering control to clients that can reach it, so publish it only on your trusted LAN. Choose an engine profile and click **Connect** to access its steering. That can start the model and swap out another one. **Refresh** reconciles the current steering, **Reset all** clears Studio-managed steering, and the four preset slots save or apply complete mixes.
 
 The Compose setup defaults to Basalt and the model ID `basalt-qwen4-35b-vector`. Studio exposes all 32 vectors in the Qwen4 collection through `/upstream/<model>/control-vectors`. Each of the eight axes has a slider for its two directions and an expandable section for its debias projection and signed mean difference.
 
@@ -25,6 +25,14 @@ Basalt needs the collection under a configured `--steer-dir`. Studio uses `/mnt/
 Current Basalt supports 32 registry entries, so a full Stage 7 manifest can preload the entire collection. Studio applies a mix directly to those entries. With a partial manifest, Studio loads the missing files on demand and reclaims only its own registrations when more space is needed. Set `STUDIO_BASALT_REGISTRY_CAPACITY=8` for an older eight-slot engine. Use `STUDIO_MODEL` if your llama-swap model ID differs.
 
 GitHub Actions tests the image and publishes it to GHCR on each push. Images are tagged with the full commit SHA. Pushes to `main` also update `latest`. The Git deployment above builds from your checkout and works independently of registry access.
+
+## Use all three engine profiles
+
+On Unraid, set `STUDIO_CONFIG_VOLUME` to an existing private directory and `STUDIO_PROFILES_FILE=/config/profiles.toml` in `.env`. Copy [profiles.example.toml](profiles.example.toml) into that directory as `profiles.toml`. Set the model IDs, remote vector paths, and Orthia's HTTPS bridge URL for your installation. Profiles inherit `STUDIO_UPSTREAM_URL` unless they give their own llama-swap URL. Put the bridge's trusted CA certificate in the same directory and set `STUDIO_SENSORYBRIDGE_TOKEN` in the local environment. [Orthia listener setup](deploy/sensorybridge.md)
+
+Selection checks llama-swap availability. **Connect** opens steering for the selected profile and may start the model. If Orthia has no observed inference context, Connect sends one short warm-up request. Ambient values confirmed by the bridge and uploads confirmed by the inference hook appear separately. Reset clears strengths Studio changed in the current worker and leaves external values alone. If Studio restarts, it treats existing settings as external until they are cleared at their source.
+
+Use different profile IDs for different models and presets. Set the same `shared_target` on profiles that use different aliases or URLs to reach the same engine context. Profiles with the same configured model and llama-swap URL, or the same bridge URL, share a lock automatically. Assign `adopt_legacy_presets = true` to at most one profile per legacy backend. It uses the old presets until you first save to the profile's own file. With no profiles file, the existing environment settings and preset paths still apply.
 
 ## Use a remote ik_llama.cpp engine from Unraid
 
@@ -40,7 +48,7 @@ STUDIO_BACKEND=basalt STUDIO_UPSTREAM_URL=https://llama-swap.example.net \
 
 | Setting | Behavior |
 | --- | --- |
-| `STUDIO_BACKEND` | Use `basalt` for a preloaded Basalt registry, or `gemma` for ik_llama.cpp and the nine Gemma 4 axes. Direct runs default to `gemma`. |
+| `STUDIO_BACKEND` | Use `basalt` for Basalt and `ik_llama` for ik_llama.cpp. The legacy `gemma` name still works and remains the direct-run default. |
 | `STUDIO_UPSTREAM_URL` | llama-swap base URL. Direct runs default to `http://127.0.0.1:8080`. |
 | `STUDIO_MODEL` | llama-swap model ID. Defaults to `basalt-qwen4-35b-vector` or `wicked-stuff-vector`, depending on the backend. |
 | `STUDIO_UPSTREAM_TOKEN` | Optional upstream bearer token. |
@@ -61,3 +69,6 @@ docker build --target test .
 To check the Gemma vector files offline, run `uv run python -m studio.verify` where the files are available. To check live steering, set the target environment and add `--live`. The live check may start or swap a model and temporarily changes shared steering. Run it with other clients idle. It checks steering and generation, then restores the starting Studio-compatible strengths.
 
 The Studio API accepts integer percentage points in steps of five. Read the current revision and strengths from `GET /api/state`, then send `{"revision":"…","strengths":{…}}` to `PUT /api/steering`.
+
+
+With profiles configured, use `GET /api/profiles` to list them. Use `/api/profiles/{id}/availability` for discovery without starting a model, then `POST /api/profiles/{id}/connect` with `X-Studio-Action: connect` to open the engine. The same prefix exposes `state`, `steering`, and `presets`. The old unscoped endpoints address the default profile.

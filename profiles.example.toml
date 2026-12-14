@@ -1,0 +1,23 @@
+default_profile = "ik_llama"
+
+[profiles.ik_llama]
+backend = "ik_llama"
+label = "Wicked Stuff"
+model = "wicked-stuff-vector"
+vector_directory = "/mnt/storage/models/gemma4/vectors"
+adopt_legacy_presets = true
+
+[profiles.basalt]
+backend = "basalt"
+label = "Basalt Qwen4"
+model = "basalt-qwen4-35b-vector"
+vector_directory = "/mnt/storage/models/qwen4-35b-a3b/vectors"
+adopt_legacy_presets = true
+
+[profiles.sensorybridge]
+backend = "sensorybridge"
+label = "Orthia"
+model = "orthia-31b-sensory"
+steering_url = "https://orthia.example.lan:7777"
+steering_token_env = "STUDIO_SENSORYBRIDGE_TOKEN"
+steering_ca_file = "/config/orthia-ca.pem"

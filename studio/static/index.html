@@ -23,6 +23,7 @@
         <p><code id="model"></code> <span class="divider">/</span> <span id="backend"></span></p>
       </div>
       <div class="actions">
+        <label class="profile-label" id="profile-label" hidden>Engine profile <select id="profile"></select></label>
         <button id="refresh" type="button">Refresh</button>
         <button id="connect" class="primary" type="button" hidden>Connect</button>
       </div>
@@ -45,6 +46,7 @@
             <span class="count" id="count" aria-label="Active controls">—</span>
           </div>
           <div id="confirmed" class="confirmed"></div>
+          <p id="evidence" class="feedback" role="status" hidden></p>
           <p id="feedback" class="feedback" role="status" aria-live="polite">Checking llama-swap…</p>
         </section>
         <section class="panel presets" aria-labelledby="presets-heading">

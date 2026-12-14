@@ -15,8 +15,12 @@ services:
       STUDIO_UPSTREAM_URL: ${STUDIO_UPSTREAM_URL:?Set the llama-swap base URL in .env}
       STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
       STUDIO_UPSTREAM_TOKEN: ${STUDIO_UPSTREAM_TOKEN:-}
+      STUDIO_PROFILES_FILE: ${STUDIO_PROFILES_FILE:-}
+      STUDIO_SENSORYBRIDGE_TOKEN: ${STUDIO_SENSORYBRIDGE_TOKEN:-}
     volumes:
       - ${STUDIO_STATE_VOLUME:-studio-state}:/state
+      - ${STUDIO_CONFIG_VOLUME:-studio-config}:/config:ro
 
 volumes:
   studio-state:
+  studio-config:

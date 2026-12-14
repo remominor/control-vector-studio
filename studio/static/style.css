@@ -95,3 +95,7 @@ input[type="range"]::-moz-range-thumb { height: 10px; width: 10px; border: 2px s
   .axis-grid { grid-template-columns: 1fr; }
   .panel-head, .axis { padding-inline: 15px; }
 }
+
+.profile-label { display: grid; gap: 4px; font-size: .72rem; color: var(--muted); }
+.profile-label[hidden] { display: none; }
+.profile-label select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); padding: 5px; }

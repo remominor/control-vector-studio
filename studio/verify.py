@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--live", action="store_true", help="Start the model and temporarily change global steering.")
     args = parser.parse_args()
     settings = Settings.from_env()
-    if settings.backend == "gemma":
+    if settings.canonical_backend == "ik_llama":
         if not args.live or settings.check_local_vectors:
             check_files(settings.directory)
     elif not args.live:
