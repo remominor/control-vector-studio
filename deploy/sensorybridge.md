@@ -39,9 +39,14 @@ Use a random token of at least 32 printable characters. Prefer `SENSORY_API_TOKE
 `SENSORY_API_TOKEN` so the secret stays out of `ps`, unit files, and container inspection. Restrict
 permissions on the token file. Set `SENSORY_API_MODEL` to the exact llama-swap model ID in the Studio
 profile; the listener reports it as `model_id` and Studio refuses a bridge that belongs to a different
-model. Preload approved senses with `SENSORY_SENSES_DIR` — with a token configured the `injector`
-CLI can no longer reach `/load-dir` or `/rebind` over loopback, because the token applies to every
-route.
+model. The `injector` CLI reads `SENSORY_API_TOKEN` or `SENSORY_API_TOKEN_FILE` from its own
+environment and sends the same credential, so `--senses-dir` and `--host` keep working against a
+protected worker. Export the same variable in the shell you run it from, or preload approved senses
+with `SENSORY_SENSES_DIR` in the worker environment.
+
+llama-swap usually watches its config file. Saving `config.yaml` reloads it and **unloads whichever
+model is currently serving**, cutting in-flight requests — make the edit while the engine is idle, or
+restart the service yourself so you pick the moment.
 
 Then restrict the port to the Studio host in the workstation firewall:
 

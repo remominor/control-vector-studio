@@ -268,10 +268,10 @@ index 2b38888..5da5126 100644
  name = "zmij"
  version = "1.0.23"
 diff --git a/README.md b/README.md
-index 7bbaf8f..eaf3537 100644
+index 7bbaf8f..2f5c227 100644
 --- a/README.md
 +++ b/README.md
-@@ -120,7 +120,59 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
+@@ -120,7 +120,64 @@ SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
  
  You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
  
@@ -317,6 +317,11 @@ index 7bbaf8f..eaf3537 100644
 +`POST /rebind` to a non-loopback address is answered `403` unless `SENSORY_ALLOW_REBIND=1`, so a
 +network client cannot widen the listener's reach.
 +
++`sensory_injector` reads `SENSORY_API_TOKEN` and `SENSORY_API_TOKEN_FILE` from its own environment and
++sends the same credential, so `--senses-dir` and `--host` keep working against a protected worker. The
++listener is started by the payload when the worker process starts, so the port is open before a model
++is loaded into it.
++
 +Plain HTTP carries that bearer token in the clear. Bind a LAN address only, restrict the port to
 +clients you trust in the host firewall, or set `SENSORY_TLS_CERT_FILE` and `SENSORY_TLS_KEY_FILE`.
 +The payload logs a warning at startup when it is authenticated over plain HTTP on a non-loopback
@@ -332,7 +337,7 @@ index 7bbaf8f..eaf3537 100644
  
  ### 2. Load a Control Vector & Trigger a Pulse
  
-@@ -156,18 +208,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
+@@ -156,18 +213,18 @@ curl -X POST http://127.0.0.1:7777/pulse \
  
  ## HTTP API Reference
  
@@ -354,7 +359,7 @@ index 7bbaf8f..eaf3537 100644
  | `POST /clear` | Clear active impulses (and ambient senses unless `impulses_only: true`) |
  | `POST /telemetry` | Enable/disable live `l_out` proprioception callback and set `probe_layer` |
  | `GET /telemetry` | Read latest proprioception sample and rolling 128-token history |
-@@ -227,10 +279,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
+@@ -227,10 +284,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
  ```json
  {
    "sense": "warm_touch",
@@ -372,6 +377,140 @@ index 7bbaf8f..eaf3537 100644
  
  #### `POST /config`
  ```json
+diff --git a/injector/src/http.rs b/injector/src/http.rs
+index 64dcf95..381161c 100644
+--- a/injector/src/http.rs
++++ b/injector/src/http.rs
+@@ -1,5 +1,6 @@
+ use std::io::{Read, Write};
+ use std::net::{IpAddr, SocketAddr, TcpStream};
++use std::sync::OnceLock;
+ use std::time::{Duration, Instant};
+ 
+ pub fn json_escape(s: &str) -> String {
+@@ -17,6 +18,26 @@ pub fn json_escape(s: &str) -> String {
+     out
+ }
+ 
++/// Bearer token for the payload, read from the same variables the listener accepts.
++/// A worker with SENSORY_API_TOKEN set answers 401 to everything, including the probe below.
++fn authorization_header() -> Option<&'static str> {
++    static HEADER: OnceLock<Option<String>> = OnceLock::new();
++    HEADER
++        .get_or_init(|| {
++            let token = std::env::var("SENSORY_API_TOKEN")
++                .ok()
++                .filter(|value| !value.trim().is_empty())
++                .or_else(|| {
++                    std::env::var("SENSORY_API_TOKEN_FILE")
++                        .ok()
++                        .and_then(|path| std::fs::read_to_string(path).ok())
++                })?;
++            let token = token.trim().to_string();
++            (!token.is_empty()).then(|| format!("Authorization: Bearer {token}\r\n"))
++        })
++        .as_deref()
++}
++
+ pub fn http_request(
+     port: u16,
+     method: &str,
+@@ -29,15 +50,16 @@ pub fn http_request(
+     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+ 
+     let payload = body.unwrap_or("");
++    let auth = authorization_header().unwrap_or("");
+     let req = if body.is_some() {
+         format!(
+-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+-            method, path, port, payload.len(), payload
++            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++            method, path, port, auth, payload.len(), payload
+         )
+     } else {
+         format!(
+-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+-            method, path, port
++            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Connection: close\r\n\r\n",
++            method, path, port, auth
+         )
+     };
+ 
+@@ -60,17 +82,26 @@ pub fn wait_for_bridge_port(pid: u32, base_port: u16, timeout: Duration) -> Opti
+     let needle_sp = format!("\"worker_pid\": {}", pid);
+     let deadline = Instant::now() + timeout;
+ 
++    let mut refused = false;
+     while Instant::now() < deadline {
+         for offset in 0..16u16 {
+             let port = base_port.saturating_add(offset);
+-            if let Some((200, body)) = http_request(port, "GET", "/status", None) {
+-                if body.contains(&needle) || body.contains(&needle_sp) {
++            if let Some((status, body)) = http_request(port, "GET", "/status", None) {
++                if status == 401 {
++                    refused = true;
++                } else if status == 200 && (body.contains(&needle) || body.contains(&needle_sp)) {
+                     return Some(port);
+                 }
+             }
+         }
+         std::thread::sleep(Duration::from_millis(100));
+     }
++    if refused {
++        eprintln!(
++            "[!] A listener answered but refused authentication. Export the worker's \
++             SENSORY_API_TOKEN or SENSORY_API_TOKEN_FILE first."
++        );
++    }
+     None
+ }
+ 
+@@ -152,3 +183,45 @@ pub fn rebind_bridge_host(pid: u32, base_port: u16, host: &str) -> u16 {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::wait_for_bridge_port;
++    use std::io::{Read, Write};
++    use std::time::Duration;
++
++    /// A worker with SENSORY_API_TOKEN set answers 401 to everything, so the injector has to
++    /// present the same credential the listener was configured with.
++    #[test]
++    fn the_probe_presents_the_configured_bearer_token() {
++        // edition 2024: the environment is shared with other tests in this binary.
++        unsafe { std::env::set_var("SENSORY_API_TOKEN", "an-injector-test-token-of-sufficient-length") };
++
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let server = std::thread::spawn(move || {
++            let (mut socket, _) = listener.accept().unwrap();
++            let mut buffer = [0u8; 1024];
++            let read = socket.read(&mut buffer).unwrap();
++            let head = String::from_utf8_lossy(&buffer[..read]).into_owned();
++            let authorized = head.contains("Authorization: Bearer an-injector-test-token");
++            let body = "{\"worker_pid\":4242}";
++            let status = if authorized { "200 OK" } else { "401 Unauthorized" };
++            let response = format!(
++                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
++                 Connection: close\r\n\r\n{body}",
++                body.len()
++            );
++            socket.write_all(response.as_bytes()).unwrap();
++            socket.flush().unwrap();
++            authorized
++        });
++
++        let found = wait_for_bridge_port(4242, port, Duration::from_secs(3));
++        assert_eq!(found, Some(port), "the authorized worker was not located");
++        assert!(
++            server.join().unwrap(),
++            "the request reached the listener without a bearer token"
++        );
++    }
++}
 diff --git a/payload/Cargo.toml b/payload/Cargo.toml
 index 4b30d88..4eb3670 100644
 --- a/payload/Cargo.toml
